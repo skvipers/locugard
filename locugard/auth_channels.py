@@ -742,7 +742,7 @@ class AuthChannels:
         self.store.audit("role_changed", "ok", account_id=ctx.account_id, extra={"target_account_id": target_account_id, "old_role": old_role, "new_role": new_role})
         return self.store.get_account(target_account_id)
 
-    def suspend_account(self, ctx: VerifiedContext, *, target_account_id: str, second_verification_id: str | None = None, target_digest: str | None = None) -> None:
+    def suspend_account(self, ctx: VerifiedContext, *, target_account_id: str, second_verification_id: str | None = None, target_digest: str | None = None, guest_only: bool = False) -> None:
         if ctx.role != "owner":
             raise AuthError("owner_required", status_code=403)
         if not self.auth.is_fresh(ctx):
@@ -754,6 +754,8 @@ class AuthChannels:
             cur = conn.execute("SELECT * FROM accounts WHERE account_id = ?", (target_account_id,)).fetchone()
             if not actor or not cur:
                 raise AuthError("account_not_found", status_code=404)
+            if guest_only and cur["role"] != "guest":
+                raise AuthError("guest_required", status_code=403)
             eff = self.auth.compute_effective_mode(policy, actor_min_mode=actor["min_mode"], target_min_mode=cur["min_mode"], action_min_mode=2, network_zone=ctx.network_zone)
             if cur["role"] == "owner" and eff >= 3:
                 self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=op_id, require_owner=True, expected_target_digest=target_digest, effective_mode=eff)

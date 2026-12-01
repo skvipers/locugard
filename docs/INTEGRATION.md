@@ -257,6 +257,21 @@ Keeps a **single `LOCUGARD_ORIGIN`** (`https://apogeus.home.arpa:8443`) for Pass
 
 ---
 
+## 3.5 Guest Accounts for the Apogeus App (native owner Bearer token)
+
+A guest is a regular `guest`-role account with its own OS-keystore key. The owner creates it from the app; the guest device enrolls with a one-time code and is approved by the owner. No cookies, no browser: every call below carries the owner's native `Authorization: Bearer <access_token>` (audience `apogeus`) and requires a **fresh** session (`fresh_verification_required`, HTTP 403, otherwise — re-run `/auth/app/login/verify` with `user_verified: true`).
+
+1. **`POST /api/guest-invitations`** — create the guest account and a registration code. Request: `{"display_name": "Guest"}` (1–40 printable chars). Response `201`: `{"enrollment_id", "secret", "target_account_id": "acc_<16 hex>", "allowed_role": "guest", "expires_at"}` — code TTL 5 min, 5 invitations per hour per owner. Errors: `invalid_payload` (422), `owner_required` (403), `rate_limited` (429).
+2. **Guest device enrolls** with the existing native contract (§3.1): `POST /auth/app/register/options` `{"enrollment_id", "secret"}` → `POST /auth/app/register/submit` with `requested_role: "guest"` → `{"request_id", "device_id", "state": "pending", "key_fingerprint", "expires_at"}` (request TTL 10 min).
+3. **`GET /api/guest-accounts`** — list for the owner screen. Response `200`: `{"accounts": [{"account_id", "display_name"}], "registrations": [{"request_id", "device_id", "target_account_id", "requested_role", "key_fingerprint", "created_at", "expires_at", "state", "device_name", "device_kind", "hardware_binding"}]}` (pending guest requests only).
+4. **`POST /api/guest-registrations/{request_id}/approve`** — bind the device to the guest account. Request: `{}` (Mode 3: `{"second_verification_id": "..."}`). Errors: `registration_request_not_pending` (409), `guest_required` (403), `fresh_verification_required` (403).
+5. **Guest device logs in**: `POST /auth/app/login/options` `{"device_id"}` → `POST /auth/app/login/verify` `{"device_id", "audience": "apogeus", "challenge_id", "user_verified": true, "signature_b64"}`. The access token carries `role = "guest"`; Apogeus accepts it only on the guest chat routes (`docs/GUEST_ACCESS.md` in Apogeus).
+6. **`POST /api/guest-accounts/{account_id}/revoke`** — suspend the guest account: all its sessions and refresh chains are revoked, `account_suspended` is pushed to the revocation stream. Guest accounts only (`guest_required`, 403, for any other account). Request: `{}`.
+
+Guests cannot create invitations, approve registrations or revoke accounts (`owner_required`, 403).
+
+---
+
 ## 4. Embedding LocuGard in Your Own App
 
 ### Protecting Your Own Starlette / FastAPI Route

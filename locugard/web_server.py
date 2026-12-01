@@ -247,6 +247,50 @@ def create_web_app(
         except AuthError as e:
             return _err(e)
 
+    def native_owner(req: Request):
+        ctx = auth.verify_session(_extract_bearer(req), expected_audience="apogeus",
+                                  peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+        if ctx.role != "owner":
+            raise AuthError("owner_required", status_code=403)
+        return ctx
+
+    async def guest_accounts(req: Request) -> JSONResponse:
+        try:
+            native_owner(req)
+            accounts = [{"account_id": a["account_id"], "display_name": a["display_name"]}
+                        for a in auth.store.list_accounts() if a["role"] == "guest"]
+            pending = [r for r in auth.store.list_registration_requests(state="pending") if r["requested_role"] == "guest"]
+            return JSONResponse({"accounts": accounts, "registrations": pending}, headers={"Cache-Control": "no-store"})
+        except AuthError as e:
+            return _err(e)
+
+    async def revoke_guest(req: Request) -> JSONResponse:
+        try:
+            ch.suspend_account(native_owner(req), target_account_id=req.path_params["account_id"], guest_only=True)
+            return JSONResponse({"state": "suspended"})
+        except AuthError as e:
+            return _err(e)
+
+    async def approve_guest(req: Request) -> JSONResponse:
+        try:
+            ctx = native_owner(req)
+            body = await _json_obj(req, allow_empty=True)
+            return JSONResponse(auth.approve_registration(ctx, request_id=req.path_params["request_id"],
+                                second_verification_id=body.get("second_verification_id"), guest_only=True))
+        except AuthError as e:
+            return _err(e)
+
+    async def create_guest_invitation(req: Request) -> JSONResponse:
+        try:
+            ctx = native_owner(req)
+            body = await _json_obj(req)
+            if set(body) != {"display_name"} or not isinstance(body["display_name"], str):
+                raise AuthError("invalid_payload", status_code=422)
+            invitation = auth.create_enrollment_code(ctx, target_account_id="", new_guest_name=body["display_name"])
+            return JSONResponse(invitation, status_code=201, headers={"Cache-Control": "no-store"})
+        except AuthError as e:
+            return _err(e)
+
     async def create_enrollment(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
@@ -748,6 +792,10 @@ def create_web_app(
         Route("/auth/reauth/verify", reauth_verify, methods=["POST"]),
         Route("/auth/logout", logout, methods=["POST"]),
         Route("/api/accounts", list_accounts_ep, methods=["GET"]),
+        Route("/api/guest-invitations", create_guest_invitation, methods=["POST"]),
+        Route("/api/guest-accounts", guest_accounts, methods=["GET"]),
+        Route("/api/guest-accounts/{account_id}/revoke", revoke_guest, methods=["POST"]),
+        Route("/api/guest-registrations/{request_id}/approve", approve_guest, methods=["POST"]),
         Route("/api/devices", list_devices_ep, methods=["GET"]),
         Route("/api/devices/enrollment-codes", create_enrollment, methods=["POST"]),
         Route("/api/devices/registrations", list_registrations_ep, methods=["GET"]),

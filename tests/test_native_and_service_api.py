@@ -280,6 +280,37 @@ class TestNativeAndServiceContract(unittest.TestCase):
                 self.assertEqual(ref["audience"], "apogeus")
                 active_access = ref["access_token"]
 
+                def guest_api(path, body=None, token=active_access, expected=200):
+                    status, payload, _ = _https_json(origin + path, ctx=ssl_ctx, body=body,
+                        headers={"Authorization": "Bearer " + token}, method="GET" if body is None else "POST")
+                    self.assertEqual(status, expected, payload.get("error"))
+                    return payload
+
+                invite = guest_api("/api/guest-invitations", {"display_name": "Guest"}, expected=201)
+                self.assertEqual(invite["allowed_role"], "guest")
+                code = {k: invite[k] for k in ("secret", "enrollment_id")}
+                opts = guest_api("/auth/app/register/options", code)
+                guest_key, guest_pem = _gen_ec_key()
+                def proof(prefix, options):
+                    msg = prefix.encode() + bytes.fromhex(options["challenge_hex"])
+                    return base64.urlsafe_b64encode(_sign_ec(guest_key, msg)).decode()
+                registration = guest_api("/auth/app/register/submit", dict(code, requested_role="guest",
+                    challenge_id=opts["challenge_id"], device_name="Guest app", hardware_binding=True,
+                    public_key_pem=guest_pem.decode(),
+                    signature_b64=proof(f"locugard:app_register:{rp_id}:{code['enrollment_id']}:", opts)))
+                pending = guest_api("/api/guest-accounts")["registrations"]
+                self.assertIn(registration["request_id"], [r["request_id"] for r in pending])
+                guest_api("/api/guest-registrations/" + registration["request_id"] + "/approve", {})
+                device = registration["device_id"]
+                login = guest_api("/auth/app/login/options", {"device_id": device})
+                guest_token = guest_api("/auth/app/login/verify", dict(device_id=device, audience="apogeus",
+                    challenge_id=login["challenge_id"], user_verified=True,
+                    signature_b64=proof(f"locugard:app_login:{rp_id}:{device}:", login)))["access_token"]
+                guest_api("/api/guest-invitations", {"display_name": "Denied"}, token=guest_token, expected=403)
+                guest_api("/api/guest-accounts/" + owner_acc_id + "/revoke", {}, expected=403)
+                guest_api("/api/guest-accounts/" + invite["target_account_id"] + "/revoke", {})
+                self.assertFalse(channels.introspect_token(access_token=guest_token, expected_audience="apogeus")["active"])
+
                 # 7. Service introspection: Apogeus succeeds, Docalaizer rejected (audience_mismatch), bad token 401
                 st, intr_ok, _ = _https_json(
                     f"{origin}/api/service/introspect",
@@ -317,12 +348,20 @@ class TestNativeAndServiceContract(unittest.TestCase):
                 self.assertEqual(st, 401)
 
                 # 8. Real-time SSE revocation push for open WebSocket in Apogeus
+                # (start after the account_suspended event emitted by the guest revoke above)
+                st, poll_before, _ = _https_json(
+                    f"{origin}/api/service/revocations?since_seq=0",
+                    headers={"Authorization": f"Bearer {apogeus_svc_token}"},
+                    ctx=ssl_ctx,
+                )
+                self.assertEqual(st, 200)
+                sse_since = poll_before["last_seq"]
                 sse_received: list[dict] = []
                 sse_connected = threading.Event()
 
                 def _sse_reader() -> None:
                     req = urllib.request.Request(
-                        f"{origin}/api/service/events?since_seq=0&heartbeat_s=5&max_events=1",
+                        f"{origin}/api/service/events?since_seq={sse_since}&heartbeat_s=5&max_events=1",
                         headers={"Authorization": f"Bearer {apogeus_svc_token}"},
                     )
                     with urllib.request.urlopen(req, context=ssl_ctx, timeout=8.0) as resp:

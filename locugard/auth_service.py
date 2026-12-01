@@ -608,7 +608,7 @@ class AuthService:
 
     # --- P3: Регистрация нового устройства/ключа ---
 
-    def create_enrollment_code(self, ctx: VerifiedContext, *, target_account_id: str) -> dict[str, Any]:
+    def create_enrollment_code(self, ctx: VerifiedContext, *, target_account_id: str, new_guest_name: str | None = None) -> dict[str, Any]:
         if ctx.role != "owner":
             raise AuthError("owner_required", status_code=403)
         if not self.is_fresh(ctx):
@@ -619,6 +619,16 @@ class AuthService:
         enr_id, raw_secret, now = f"enr_{secrets.token_hex(8)}", secrets.token_urlsafe(32), time.time()
         with self.store.transaction() as conn:
             actor = conn.execute("SELECT * FROM accounts WHERE account_id = ? AND state = 'active'", (ctx.account_id,)).fetchone()
+            if not actor or actor["role"] != "owner":
+                raise AuthError("owner_required", status_code=403)
+            if new_guest_name is not None:
+                if not isinstance(new_guest_name, str) or not 1 <= len(new_guest_name.strip()) <= 40 or not new_guest_name.isprintable():
+                    raise AuthError("invalid_display_name", status_code=422)
+                target_account_id = f"acc_{secrets.token_hex(8)}"
+                conn.execute(
+                    "INSERT INTO accounts(account_id,display_name,role,state,min_mode,policy_version,created_at,updated_at) "
+                    "VALUES (?,?,'guest','active',2,1,?,?)", (target_account_id, new_guest_name.strip(), now, now),
+                )
             target = conn.execute("SELECT * FROM accounts WHERE account_id = ? AND state = 'active'", (target_account_id,)).fetchone()
             if not actor or not target:
                 raise AuthError("target_account_invalid", status_code=404)
@@ -764,7 +774,7 @@ class AuthService:
         self.store.audit("registration_request_created", "ok", account_id=out["account_id"], device_id=out["device_id"], credential_id=out["credential_id"], extra={"request_id": out["request_id"], "requested_role": requested_role, "key_fingerprint": out["key_fingerprint"]})
         return {"request_id": out["request_id"], "device_id": out["device_id"], "state": "pending", "key_fingerprint": out["key_fingerprint"]}
 
-    def approve_registration(self, ctx: VerifiedContext, *, request_id: str, second_verification_id: str | None = None) -> dict[str, Any]:
+    def approve_registration(self, ctx: VerifiedContext, *, request_id: str, second_verification_id: str | None = None, guest_only: bool = False) -> dict[str, Any]:
         if ctx.role != "owner":
             raise AuthError("owner_required", status_code=403)
         if not self.is_fresh(ctx):
@@ -777,6 +787,8 @@ class AuthService:
             req = conn.execute("SELECT * FROM registration_requests WHERE request_id = ?", (request_id,)).fetchone()
             if not req or req["state"] != "pending":
                 err = AuthError("registration_request_not_pending", status_code=409)
+            elif guest_only and req["requested_role"] != "guest":
+                err = AuthError("guest_required", status_code=403)
             elif now > req["expires_at"]:
                 conn.execute("UPDATE registration_requests SET state = 'expired', resolved_at = ? WHERE request_id = ?", (now, request_id))
                 conn.execute("UPDATE devices SET state = 'revoked', revoked_at = ?, revocation_reason = 'expired' WHERE device_id = ?", (now, req["device_id"]))
@@ -787,7 +799,7 @@ class AuthService:
                 target = conn.execute("SELECT * FROM accounts WHERE account_id = ? AND state = 'active'", (req["target_account_id"],)).fetchone()
                 actor = conn.execute("SELECT * FROM accounts WHERE account_id = ? AND state = 'active'", (ctx.account_id,)).fetchone()
                 cand_dev = conn.execute("SELECT * FROM devices WHERE device_id = ?", (req["device_id"],)).fetchone()
-                if not target or not actor or not code or not cand_dev or req["requested_role"] != target["role"] or code["allowed_role"] != target["role"]:
+                if not target or not actor or actor["role"] != "owner" or not code or not cand_dev or req["requested_role"] != target["role"] or code["allowed_role"] != target["role"]:
                     err = AuthError("role_or_target_changed", status_code=409)
                 else:
                     eff = self.compute_effective_mode(policy, actor_min_mode=actor["min_mode"], target_min_mode=target["min_mode"], action_min_mode=2, network_zone=ctx.network_zone)
