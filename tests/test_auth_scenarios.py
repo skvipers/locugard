@@ -49,11 +49,20 @@ def _sign_ec(priv, msg: bytes) -> bytes:
     return priv.sign(msg, ec.ECDSA(hashes.SHA256()))
 
 
-def _make_reg(chal_b64: str, origin: str, rp_id: str, priv, cred_id: bytes, backed_up: bool = False) -> dict:
+def _cose_key(priv):
     nums = priv.public_key().public_numbers()
-    cose = cbor2.dumps({1: 2, 3: -7, -1: 1, -2: nums.x.to_bytes(32, "big"), -3: nums.y.to_bytes(32, "big")})
+    return cbor2.dumps({1: 2, 3: -7, -1: 1, -2: nums.x.to_bytes(32, "big"), -3: nums.y.to_bytes(32, "big")})
+
+
+def _provision(store, public_key, *, hardware=True, asset=None):
+    store.import_managed_key(public_key, asset_id=asset or os.urandom(8).hex(),
+                             evidence_ref="test inventory", hardware=hardware, per_use_uv=True)
+
+
+def _make_reg(chal_b64: str, origin: str, rp_id: str, priv, cred_id: bytes, backed_up: bool = False, backup_eligible: bool = False) -> dict:
+    cose = _cose_key(priv)
     cd = json.dumps({"type": "webauthn.create", "challenge": chal_b64, "origin": origin, "crossOrigin": False}).encode()
-    flags = 0x45 | (0x18 if backed_up else 0x00)  # UP|UV|AT (+ BE|BS)
+    flags = 0x45 | (0x18 if backed_up else 0x08 if backup_eligible else 0x00)  # UP|UV|AT (+ BE|BS)
     ad = hashlib.sha256(rp_id.encode()).digest() + bytes([flags]) + struct.pack(">I", 1) + (b"\x00" * 16) + struct.pack(">H", len(cred_id)) + cred_id + cose
     att = cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": ad})
     return {"id": bytes_to_base64url(cred_id), "rawId": bytes_to_base64url(cred_id), "type": "public-key", "response": {"clientDataJSON": bytes_to_base64url(cd), "attestationObject": bytes_to_base64url(att)}}
@@ -135,6 +144,7 @@ class TestAllEightScenarios(unittest.TestCase):
 
         # P0: bootstrap первого owner (с аппаратной меткой для тестов режимов 3–4)
         self.owner_key, _ = _gen_ec_key()
+        _provision(self.store, _cose_key(self.owner_key))
         self.owner_cid = os.urandom(32)
         b = self.auth.bootstrap_owner_begin("Alice")
         boot = self.auth.bootstrap_owner_complete(
@@ -159,6 +169,8 @@ class TestAllEightScenarios(unittest.TestCase):
     def _enroll_web_device(self, owner_ctx, target_acc_id: str, role: str, name: str, *, hw: bool = False, backed_up: bool = False, second_ver_id: str | None = None):
         enr = self.auth.create_enrollment_code(owner_ctx, target_account_id=target_acc_id)
         priv, _ = _gen_ec_key()
+        if hw:
+            _provision(self.store, _cose_key(priv))
         cid = os.urandom(32)
         ropt = self.auth.register_begin(enrollment_id=enr["enrollment_id"], secret=enr["secret"])
         sub = self.auth.submit_registration(
@@ -258,6 +270,7 @@ class TestAllEightScenarios(unittest.TestCase):
     def test_s6_app_refresh_reuse_and_idle_not_extended(self) -> None:
         # P2 & P7: вход приложения, ротация refresh, повтор старого поколения -> отзыв цепочки и сессии (T23)
         priv, pub_pem = _gen_ec_key()
+        _provision(self.store, pub_pem)
         app_dev = self.ch.register_app_device_direct(account_id=self.owner_id, device_name="App-Win", public_key_pem=pub_pem, hardware_binding=True)
         c = self.ch.app_login_begin(device_id=app_dev["device_id"])
         msg = f"locugard:app_login:{self.rp_id}:{app_dev['device_id']}:".encode() + bytes.fromhex(c["challenge_hex"])
@@ -407,11 +420,17 @@ class TestAllEightScenarios(unittest.TestCase):
             new_public_key_pem=rec_pub, pop_signature=pop_sig, device_name="Recovered-Phone",
         )
         conf_msg = f"locugard:recovery_confirm:{sub_rec['recovery_request_id']}:{sub_rec['revocation_scope']}:".encode() + bytes.fromhex(sub_rec["confirm_challenge_hex"])
+        from webauthn.helpers import bytes_to_base64url
+        replacement, _ = _gen_ec_key()
+        replacement_id = os.urandom(32)
+        registration = _make_reg(bytes_to_base64url(bytes.fromhex(sub_rec["confirm_challenge_hex"])),
+                                 self.origin, self.rp_id, replacement, replacement_id)
         done_rec = self.ch.recovery_confirm(
-            recovery_request_id=sub_rec["recovery_request_id"],
+            recovery_request_id=sub_rec["recovery_request_id"], passkey_registration=registration,
             confirm_signature=_sign_ec(rec_k, conf_msg),
             origin=self.origin,
         )
+        self.assertEqual(self._web_login(replacement, replacement_id, 2)["account_id"], self.owner_id)
         self.assertEqual(done_rec["state"], "completed")
         # Старая сессия отозвана
         with self.assertRaises(AuthError):

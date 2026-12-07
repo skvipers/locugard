@@ -14,6 +14,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from tests.test_auth_scenarios import _provision, _cose_key
+from locugard.service_client import ServiceSessionClient, ServiceSessionDenied
 from locugard.auth_channels import AuthChannels
 from locugard.auth_permissions import AuthPermissionsBridge
 from locugard.auth_service import AuthService
@@ -189,6 +191,7 @@ class TestNativeAndServiceContract(unittest.TestCase):
                 self.assertEqual(ro["allowed_role"], "owner")
 
                 app_priv, app_pub_pem_bytes = _gen_ec_key()
+                _provision(store, app_pub_pem_bytes)
                 app_pub_pem = app_pub_pem_bytes.decode("utf-8")
                 reg_msg = f"locugard:app_register:{ro['rp_id']}:{enr['enrollment_id']}:".encode() + bytes.fromhex(ro["challenge_hex"])
                 reg_sig = base64.urlsafe_b64encode(_sign_ec(app_priv, reg_msg)).decode("ascii")
@@ -286,11 +289,14 @@ class TestNativeAndServiceContract(unittest.TestCase):
                     self.assertEqual(status, expected, payload.get("error"))
                     return payload
 
+                guard = ServiceSessionClient(origin, audience="apogeus", service_token=apogeus_svc_token, ssl_context=ssl_ctx)
+                self.assertEqual(guard.require_active(active_access, peer_ip="127.0.0.1")["account_id"], owner_acc_id)
                 invite = guest_api("/api/guest-invitations", {"display_name": "Guest"}, expected=201)
                 self.assertEqual(invite["allowed_role"], "guest")
                 code = {k: invite[k] for k in ("secret", "enrollment_id")}
                 opts = guest_api("/auth/app/register/options", code)
                 guest_key, guest_pem = _gen_ec_key()
+                _provision(store, guest_pem)
                 def proof(prefix, options):
                     msg = prefix.encode() + bytes.fromhex(options["challenge_hex"])
                     return base64.urlsafe_b64encode(_sign_ec(guest_key, msg)).decode()
@@ -394,6 +400,8 @@ class TestNativeAndServiceContract(unittest.TestCase):
                 self.assertEqual(sse_received[0]["device_id"], native_dev_id)
                 self.assertLess(latency_s, 1.0, f"SSE revocation took too long: {latency_s:.3f}s")
 
+                with self.assertRaises(ServiceSessionDenied):
+                    guard.require_active(active_access, peer_ip="127.0.0.1")
                 # Immediately after revocation, Apogeus introspect rejects the token
                 st, intr_after, _ = _https_json(
                     f"{origin}/api/service/introspect",

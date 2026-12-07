@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from tests.test_auth_scenarios import _provision, _cose_key
 from locugard.auth_channels import AuthChannels
 from locugard.auth_permissions import AuthPermissionsBridge
 from locugard.auth_service import AuthService
@@ -156,6 +157,7 @@ class TestPairingAndBrowserSSO(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 app_priv, app_pub = _gen_ec_key()
+                _provision(store, app_pub)
                 pair_msg = f"locugard:app_pair:{ps['rp_id']}:{ps['pair_id']}:".encode() + bytes.fromhex(ps["challenge_hex"])
                 pair_sig = base64.urlsafe_b64encode(_sign_ec(app_priv, pair_msg)).decode("ascii")
                 st, psub, _ = _https_json(

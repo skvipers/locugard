@@ -64,6 +64,8 @@ def _verify_ecdsa_p256(public_key_pem: bytes, message: bytes, signature: bytes) 
     from cryptography.hazmat.primitives.asymmetric import ec
 
     pub = serialization.load_pem_public_key(public_key_pem)
+    if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(pub.curve, ec.SECP256R1):
+        raise ValueError("Expected an ECDSA P-256 key")
     pub.verify(signature, message, ec.ECDSA(hashes.SHA256()))
 
 
@@ -84,13 +86,14 @@ class AuthChannels:
         dev_id, cred_id, now = f"dev_{secrets.token_hex(8)}", f"cred_{secrets.token_hex(8)}", time.time()
         fp = key_fingerprint(public_key_pem)
         with self.store.transaction() as conn:
+            hardware_binding = self.store.managed_hardware(conn, public_key_pem)
             conn.execute(
                 "INSERT INTO devices (device_id, account_id, display_name, kind, state, attestation_level, hardware_binding, created_at, activated_at) VALUES (?, ?, ?, 'app_install', 'active', ?, ?, ?, ?)",
-                (dev_id, account_id, device_name, "direct" if hardware_binding else "none", int(hardware_binding), now, now),
+                (dev_id, account_id, device_name, "managed_inventory" if hardware_binding else "none", int(hardware_binding), now, now),
             )
             conn.execute(
                 "INSERT INTO credentials (credential_id, device_id, account_id, external_credential_id, public_key, algorithm, key_type, key_fingerprint, user_verification, attestation_level, backup_state, state, created_at, activated_at) VALUES (?, ?, ?, ?, ?, 'ES256', 'os_keystore', ?, 1, ?, 'single_device', 'active', ?, ?)",
-                (cred_id, dev_id, account_id, f"app_{cred_id}", public_key_pem, fp, "direct" if hardware_binding else "none", now, now),
+                (cred_id, dev_id, account_id, f"app_{cred_id}", public_key_pem, fp, "managed_inventory" if hardware_binding else "none", now, now),
             )
         return {"device_id": dev_id, "credential_id": cred_id, "key_fingerprint": fp}
 
@@ -145,6 +148,7 @@ class AuthChannels:
         err: AuthError | None = None
         out: dict[str, Any] = {}
         with self.store.transaction() as conn:
+            hardware_binding = self.store.managed_hardware(conn, public_key_pem)
             enr, err = self.auth._validate_enrollment_code(conn, enrollment_id, secret, now)
             if err is None:
                 chal = conn.execute("SELECT * FROM challenges WHERE challenge_id = ?", (challenge_id,)).fetchone()
@@ -193,11 +197,11 @@ class AuthChannels:
                                 conn.execute("UPDATE enrollment_codes SET state = 'consumed', consumed_at = ? WHERE enrollment_id = ?", (now, enrollment_id))
                                 conn.execute(
                                     "INSERT INTO devices (device_id, account_id, display_name, kind, state, attestation_level, hardware_binding, created_at) VALUES (?, ?, ?, 'app_install', 'pending', ?, ?, ?)",
-                                    (dev_id, target["account_id"], device_name.strip() or "Native Device", "direct" if hardware_binding else "none", int(hardware_binding), now),
+                                    (dev_id, target["account_id"], device_name.strip() or "Native Device", "managed_inventory" if hardware_binding else "none", int(hardware_binding), now),
                                 )
                                 conn.execute(
                                     "INSERT INTO credentials (credential_id, device_id, account_id, external_credential_id, public_key, algorithm, key_type, key_fingerprint, user_verification, attestation_level, backup_state, state, created_at) VALUES (?, ?, ?, ?, ?, 'ES256', 'os_keystore', ?, 1, ?, 'single_device', 'pending', ?)",
-                                    (cred_id, dev_id, target["account_id"], f"app_{cred_id}", public_key_pem, fp, "direct" if hardware_binding else "none", now),
+                                    (cred_id, dev_id, target["account_id"], f"app_{cred_id}", public_key_pem, fp, "managed_inventory" if hardware_binding else "none", now),
                                 )
                                 conn.execute(
                                     "INSERT INTO registration_requests (request_id, enrollment_id, target_account_id, device_id, credential_id, requested_role, key_fingerprint, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
@@ -234,10 +238,52 @@ class AuthChannels:
                 "INSERT INTO challenges (challenge_id, purpose, device_id, challenge_bytes, origin, rp_id, issued_at, expires_at, state) VALUES (?, 'app_login', ?, ?, ?, ?, ?, ?, 'issued')",
                 (chal_id, device_id, chal_bytes, self.auth.expected_origin, self.auth.rp_id, now, now + CHALLENGE_TTL_S),
             )
-        return {"challenge_id": chal_id, "challenge_hex": chal_bytes.hex(), "rp_id": self.auth.rp_id, "expires_at": now + CHALLENGE_TTL_S}
+        from webauthn import generate_authentication_options, options_to_json
+        from webauthn.helpers.structs import UserVerificationRequirement
+
+        options = generate_authentication_options(
+            rp_id=self.auth.rp_id, challenge=chal_bytes,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        )
+        return {"challenge_id": chal_id, "challenge_hex": chal_bytes.hex(), "rp_id": self.auth.rp_id,
+                "expires_at": now + CHALLENGE_TTL_S, "passkey_options": json.loads(options_to_json(options))}
+
+    @staticmethod
+    def _managed_uv(conn, public_key):
+        return conn.execute("SELECT 1 FROM managed_keys WHERE public_key=? AND per_use_uv=1",
+                            (public_key,)).fetchone() is not None
+
+    def _verify_app_uv(self, conn, chal, cred, assertion, mode):
+        if self._managed_uv(conn, cred["public_key"]):
+            return "managed_key_uv", None
+        if mode >= 3 or not isinstance(assertion, dict):
+            raise AuthError("user_verification_required", status_code=403)
+        from webauthn import verify_authentication_response
+
+        key = conn.execute(
+            "SELECT c.* FROM credentials c JOIN devices d ON d.device_id=c.device_id "
+            "WHERE c.external_credential_id=? AND c.account_id=? AND c.key_type='passkey' "
+            "AND c.state='active' AND d.state='active' AND d.account_id=c.account_id",
+            (assertion.get("rawId") if isinstance(assertion.get("rawId"), str) else "", cred["account_id"]),
+        ).fetchone()
+        if not key:
+            raise AuthError("user_verification_required", status_code=403)
+        try:
+            verified = verify_authentication_response(
+                credential=assertion, expected_challenge=chal["challenge_bytes"],
+                expected_origin=chal["origin"], expected_rp_id=chal["rp_id"],
+                credential_public_key=key["public_key"], credential_current_sign_count=key["sign_count"],
+                require_user_verification=True,
+            )
+        except Exception as exc:
+            raise AuthError("user_verification_required", status_code=403) from exc
+        conn.execute("UPDATE credentials SET sign_count=?, last_used_at=? WHERE credential_id=?",
+                     (verified.new_sign_count, time.time(), key["credential_id"]))
+        return "app_passkey_uv", key["device_id"]
 
     def app_login_verify(
-        self, *, challenge_id: str, device_id: str, signature: bytes, user_verified: bool,
+        self, *, challenge_id: str, device_id: str, signature: bytes, user_verified: bool = False,
+        passkey_assertion: dict[str, Any] | None = None,
         peer_ip: str | None, forwarded_for: str | None = None, audience: str = "locugard",
     ) -> dict[str, Any]:
         aud = _validate_audience(audience)
@@ -288,12 +334,15 @@ class AuthChannels:
                             if acc["role"] not in mcfg["allowed_roles"]:
                                 conn.execute("UPDATE challenges SET state = 'invalidated', attempt_count = 1 WHERE challenge_id = ?", (challenge_id,))
                                 err = AuthError("role_forbidden_in_mode", status_code=403)
-                            elif mcfg["uv_required"] and not user_verified:
-                                conn.execute("UPDATE challenges SET state = 'invalidated', attempt_count = 1 WHERE challenge_id = ?", (challenge_id,))
-                                err = AuthError("user_verification_required", status_code=403)
                             elif mcfg["hardware_key_required"] and not dev["hardware_binding"]:
                                 conn.execute("UPDATE challenges SET state = 'invalidated', attempt_count = 1 WHERE challenge_id = ?", (challenge_id,))
                                 err = AuthError("hardware_key_required", status_code=403)
+                            else:
+                                try:
+                                    method, uv_device = self._verify_app_uv(conn, chal, cred, passkey_assertion, eff)
+                                except AuthError as exc:
+                                    conn.execute("UPDATE challenges SET state='invalidated', attempt_count=1 WHERE challenge_id=?", (challenge_id,))
+                                    err = exc
             if err is None:
                 ver_id, sess_id, chain_id = f"ver_{secrets.token_hex(8)}", f"sess_{secrets.token_hex(8)}", f"chn_{secrets.token_hex(8)}"
                 access_token, refresh_token, csrf_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -303,13 +352,15 @@ class AuthChannels:
                 access_exp = min(abs_exp, now + ACCESS_TOKEN_TTL_S)
                 conn.execute("UPDATE challenges SET state = 'consumed', attempt_count = 1, consumed_at = ? WHERE challenge_id = ?", (now, challenge_id))
                 conn.execute(
-                    "INSERT INTO identity_verifications (verification_id, account_id, channel, device_id, credential_id, session_id, method, challenge_id, verified_at, assurance_level, purpose) VALUES (?, ?, 'app', ?, ?, ?, 'app_keystore_uv', ?, ?, ?, 'login')",
-                    (ver_id, acc["account_id"], dev["device_id"], cred["credential_id"], sess_id, challenge_id, now, eff),
+                    "INSERT INTO identity_verifications (verification_id, account_id, channel, device_id, credential_id, session_id, method, challenge_id, verified_at, assurance_level, purpose) VALUES (?, ?, 'app', ?, ?, ?, ?, ?, ?, ?, 'login')",
+                    (ver_id, acc["account_id"], dev["device_id"], cred["credential_id"], sess_id, method, challenge_id, now, eff),
                 )
                 conn.execute(
-                    "INSERT INTO sessions (session_id, session_token_hash, csrf_token_hash, account_id, device_id, credential_id, auth_method, authenticated_at, identity_verification_id, created_at, last_activity_at, absolute_expires_at, idle_expires_at, access_token_expires_at, audience, network_zone_at_login, mode_at_login, state) VALUES (?, ?, ?, ?, ?, ?, 'app_keystore_uv', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')",
-                    (sess_id, hash_secret(access_token, self.store.pepper), hash_secret(csrf_token, self.store.pepper), acc["account_id"], dev["device_id"], cred["credential_id"], now, ver_id, now, now, abs_exp, idle_exp, access_exp, aud, zone, eff),
+                    "INSERT INTO sessions (session_id, session_token_hash, csrf_token_hash, account_id, device_id, credential_id, auth_method, authenticated_at, identity_verification_id, created_at, last_activity_at, absolute_expires_at, idle_expires_at, access_token_expires_at, audience, network_zone_at_login, mode_at_login, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')",
+                    (sess_id, hash_secret(access_token, self.store.pepper), hash_secret(csrf_token, self.store.pepper), acc["account_id"], dev["device_id"], cred["credential_id"], method, now, ver_id, now, now, abs_exp, idle_exp, access_exp, aud, zone, eff),
                 )
+                if uv_device:
+                    conn.execute("UPDATE sessions SET uv_device_id=? WHERE session_id=?", (uv_device, sess_id))
                 conn.execute(
                     "INSERT INTO refresh_token_chains (chain_id, session_id, generation, current_token_hash, rotated_at, state) VALUES (?, ?, 1, ?, ?, 'active')",
                     (chain_id, sess_id, hash_secret(refresh_token, self.store.pepper), now),
@@ -399,6 +450,8 @@ class AuthChannels:
                             elif mcfg["hardware_key_required"] and not dev["hardware_binding"]:
                                 # CRIT-10: программный ключ не может ротировать refresh в режимах 3–4
                                 err = AuthError("hardware_key_required", status_code=403)
+                            elif eff >= 3 and sess["uv_device_id"]:
+                                err = AuthError("step_up_relogin_required", status_code=401)
                             else:
                                 new_refresh, new_access = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                                 new_gen = chain["generation"] + 1
@@ -456,15 +509,18 @@ class AuthChannels:
         peer_ip: str | None = None,
         forwarded_for: str | None = None,
         touch_activity: bool = False,
+        action_min_mode: int = 1,
     ) -> dict[str, Any]:
         """Серверная интроспекция Bearer-токена для внешних сервисов (Apogeus, Docalaizer) без доступа к SQLite/pepper."""
         aud = _validate_audience(expected_audience)
+        if type(action_min_mode) is not int or action_min_mode not in MODE_DEFAULTS:
+            raise AuthError("invalid_security_mode", status_code=400)
         try:
             ctx = self.auth.verify_session(
                 access_token,
                 peer_ip=peer_ip,
                 forwarded_for=forwarded_for,
-                action_min_mode=1,
+                action_min_mode=action_min_mode,
                 touch_activity=touch_activity,
                 expected_audience=aud,
             )
@@ -822,6 +878,7 @@ class AuthChannels:
         out: dict[str, Any] = {}
         set_id_log = ""
         with self.store.transaction() as conn:
+            hardware_binding = self.store.managed_hardware(conn, new_public_key_pem)
             acc = conn.execute("SELECT * FROM accounts WHERE account_id = ?", (account_id,)).fetchone()
             if not acc or acc["role"] != "owner" or acc["state"] != "active":
                 err = AuthError("recovery_account_ineligible", status_code=403)
@@ -831,7 +888,7 @@ class AuthChannels:
                     err = AuthError("mode_4_remote_recovery_forbidden", status_code=403)
                 elif eff == 3 and self.store.count_active_owners(conn, require_active_key=True) < 2:
                     err = AuthError("mode_3_single_owner_console_only", status_code=403)
-                elif MODE_DEFAULTS[eff]["hardware_key_required"] and not hardware_binding:
+                elif MODE_DEFAULTS[eff]["hardware_key_required"] and not (hardware_binding and self._managed_uv(conn, new_public_key_pem)):
                     err = AuthError("new_key_incompatible_with_mode", status_code=403)
                 else:
                     chal = conn.execute("SELECT * FROM challenges WHERE challenge_id = ?", (challenge_id,)).fetchone()
@@ -861,8 +918,8 @@ class AuthChannels:
                 set_id_log = rc["set_id"]
                 conn.execute("UPDATE recovery_codes SET state = 'used', used_at = ? WHERE recovery_code_id = ?", (now, rc["recovery_code_id"]))
                 conn.execute("UPDATE challenges SET state = 'consumed', attempt_count = 1, consumed_at = ? WHERE challenge_id = ?", (now, challenge_id))
-                conn.execute("INSERT INTO devices (device_id, account_id, display_name, kind, state, attestation_level, hardware_binding, created_at) VALUES (?, ?, ?, 'app_install', 'pending', ?, ?, ?)", (dev_id, account_id, device_name, "direct" if hardware_binding else "none", int(hardware_binding), now))
-                conn.execute("INSERT INTO credentials (credential_id, device_id, account_id, external_credential_id, public_key, algorithm, key_type, key_fingerprint, user_verification, attestation_level, backup_state, state, created_at) VALUES (?, ?, ?, ?, ?, 'ES256', 'os_keystore', ?, 1, ?, 'single_device', 'pending', ?)", (cred_id, dev_id, account_id, f"rec_{cred_id}", new_public_key_pem, fp, "direct" if hardware_binding else "none", now))
+                conn.execute("INSERT INTO devices (device_id, account_id, display_name, kind, state, attestation_level, hardware_binding, created_at) VALUES (?, ?, ?, 'app_install', 'pending', ?, ?, ?)", (dev_id, account_id, device_name, "managed_inventory" if hardware_binding else "none", int(hardware_binding), now))
+                conn.execute("INSERT INTO credentials (credential_id, device_id, account_id, external_credential_id, public_key, algorithm, key_type, key_fingerprint, user_verification, attestation_level, backup_state, state, created_at) VALUES (?, ?, ?, ?, ?, 'ES256', 'os_keystore', ?, 1, ?, 'single_device', 'pending', ?)", (cred_id, dev_id, account_id, f"rec_{cred_id}", new_public_key_pem, fp, "managed_inventory" if hardware_binding else "none", now))
                 conn.execute("INSERT INTO recovery_requests (recovery_request_id, account_id, basis, recovery_code_id, device_id, credential_id, key_fingerprint, challenge_id, revocation_scope, policy_version, created_at, expires_at, state) VALUES (?, ?, 'recovery_code', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')", (rreq_id, account_id, rc["recovery_code_id"], dev_id, cred_id, fp, confirm_chal_id, scope, policy["policy_version"], now, now + RECOVERY_REQ_TTL_S))
                 conn.execute("INSERT INTO challenges (challenge_id, purpose, account_id, recovery_request_id, challenge_bytes, origin, rp_id, issued_at, expires_at, state) VALUES (?, 'recovery_confirm', ?, ?, ?, ?, ?, ?, ?, 'issued')", (confirm_chal_id, account_id, rreq_id, confirm_bytes, self.auth.expected_origin, self.auth.rp_id, now, now + RECOVERY_REQ_TTL_S))
                 out = {"recovery_request_id": rreq_id, "confirm_challenge_id": confirm_chal_id, "confirm_challenge_hex": confirm_bytes.hex(), "revocation_scope": scope, "key_fingerprint": fp, "device_id": dev_id}
@@ -875,6 +932,7 @@ class AuthChannels:
 
     def recovery_confirm(
         self, *, recovery_request_id: str, confirm_signature: bytes, origin: str, second_verification_id: str | None = None,
+        passkey_registration: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if origin != self.auth.expected_origin:
             raise AuthError("invalid_origin", status_code=403)
@@ -937,6 +995,31 @@ class AuthChannels:
                                     conn.execute("UPDATE challenges SET state = 'invalidated', attempt_count = 1 WHERE challenge_id = ?", (chal["challenge_id"],))
                                     err = AuthError("confirm_signature_failed", status_code=401)
             if err is None:
+                replacement_fp = rreq["key_fingerprint"]
+            if err is None and not self._managed_uv(conn, cred["public_key"]):
+                # The replacement must support a future verified login after every old key is revoked.
+                if eff >= 3 or not isinstance(passkey_registration, dict):
+                    raise AuthError("recovery_passkey_required", status_code=403)
+                from webauthn import verify_registration_response
+                from webauthn.helpers import bytes_to_base64url
+
+                try:
+                    registration = verify_registration_response(
+                        credential=passkey_registration, expected_challenge=chal["challenge_bytes"],
+                        expected_rp_id=chal["rp_id"], expected_origin=chal["origin"], require_user_verification=True,
+                    )
+                except Exception as exc:
+                    raise AuthError("verification_failed", status_code=401) from exc
+                replacement_fp = key_fingerprint(registration.credential_public_key)
+                conn.execute("UPDATE devices SET kind='web_profile', hardware_binding=0, attestation_level='none' WHERE device_id=?",
+                             (rreq["device_id"],))
+                conn.execute("UPDATE credentials SET external_credential_id=?, public_key=?, algorithm='webauthn', "
+                             "key_type='passkey', key_fingerprint=?, sign_count=?, attestation_level='none', backup_state=? "
+                             "WHERE credential_id=?", (bytes_to_base64url(registration.credential_id),
+                             registration.credential_public_key, replacement_fp, registration.sign_count,
+                             self.auth._backup_state(registration), rreq["credential_id"]))
+                conn.execute("UPDATE recovery_requests SET key_fingerprint=? WHERE recovery_request_id=?", (replacement_fp, recovery_request_id))
+            if err is None:
                 if second_verification_id:
                     conn.execute("UPDATE identity_verifications SET consumed_by_approval_id = ? WHERE verification_id = ? AND consumed_by_approval_id IS NULL", (recovery_request_id, second_verification_id))
                 conn.execute("UPDATE challenges SET state = 'consumed', attempt_count = 1, consumed_at = ? WHERE challenge_id = ?", (now, chal["challenge_id"]))
@@ -945,7 +1028,7 @@ class AuthChannels:
                 conn.execute("UPDATE devices SET state = 'active', activated_at = ? WHERE device_id = ?", (now, rreq["device_id"]))
                 conn.execute("UPDATE credentials SET state = 'active', activated_at = ? WHERE credential_id = ?", (now, rreq["credential_id"]))
                 conn.execute("UPDATE recovery_requests SET state = 'completed', second_verification_id = ?, resolved_at = ? WHERE recovery_request_id = ?", (second_verification_id, now, recovery_request_id))
-                out = {"recovery_request_id": recovery_request_id, "account_id": acc["account_id"], "device_id": rreq["device_id"], "credential_id": rreq["credential_id"], "key_fingerprint": rreq["key_fingerprint"], "state": "completed"}
+                out = {"recovery_request_id": recovery_request_id, "account_id": acc["account_id"], "device_id": rreq["device_id"], "credential_id": rreq["credential_id"], "key_fingerprint": replacement_fp, "state": "completed"}
         if err is not None:
             self.store.audit("recovery_confirm_denied", "denied", reason_code=err.code, extra={"recovery_request_id": recovery_request_id})
             raise err
@@ -967,19 +1050,49 @@ class AuthChannels:
         conn.execute("UPDATE recovery_requests SET state = 'cancelled', resolved_at = ?, resolution_reason = ? WHERE account_id = ? AND (? IS NULL OR recovery_request_id != ?) AND state = 'pending'", (now, reason, account_id, keep_rreq_id, keep_rreq_id))
         self.store.record_revocation_event_conn(conn, "account_sessions_revoked", reason=reason, account_id=account_id, occurred_at=now)
 
-    def console_recover_owner(self, *, account_id: str, new_public_key_pem: bytes, device_name: str, hardware_binding: bool = True) -> dict[str, Any]:
+    def console_recover_owner(self, *, account_id: str, new_public_key_pem: bytes = b"", device_name: str, hardware_binding: bool = False,
+                              challenge_id: str | None = None, passkey_registration: dict | None = None) -> dict[str, Any]:
         now = time.time()
         policy = self.store.get_server_policy()
         dev_id, cred_id, rreq_id = f"dev_{secrets.token_hex(8)}", f"cred_{secrets.token_hex(8)}", f"rec_{secrets.token_hex(8)}"
-        fp = key_fingerprint(new_public_key_pem)
         with self.store.transaction() as conn:
             acc = conn.execute("SELECT * FROM accounts WHERE account_id = ? AND role = 'owner'", (account_id,)).fetchone()
             if not acc:
                 raise AuthError("owner_not_found", status_code=404)
+            key, ext_id = new_public_key_pem, f"con_{cred_id}"
+            kind, key_type, algorithm, sign_count, backup = "app_install", "os_keystore", "ES256", 0, "single_device"
+            if challenge_id is not None:
+                from webauthn import verify_registration_response
+                from webauthn.helpers import bytes_to_base64url
+
+                chal = conn.execute("SELECT * FROM challenges WHERE challenge_id=? AND account_id=? "
+                                    "AND purpose='console_recover_passkey' AND state='issued' AND expires_at>?",
+                                    (challenge_id, account_id, now)).fetchone()
+                if not chal:
+                    raise AuthError("invalid_challenge")
+                try:
+                    reg = verify_registration_response(credential=passkey_registration,
+                        expected_challenge=chal["challenge_bytes"], expected_origin=chal["origin"],
+                        expected_rp_id=chal["rp_id"], require_user_verification=True)
+                except Exception as exc:
+                    raise AuthError("verification_failed") from exc
+                key, ext_id = reg.credential_public_key, bytes_to_base64url(reg.credential_id)
+                kind, key_type, algorithm = "web_profile", "passkey", "webauthn"
+                sign_count, backup = reg.sign_count, self.auth._backup_state(reg)
+                hardware_binding = self.auth._web_hardware(conn, reg)
+                conn.execute("UPDATE challenges SET state='consumed', consumed_at=? WHERE challenge_id=?", (now, challenge_id))
+            else:
+                hardware_binding = self.store.managed_hardware(conn, key)
+                if not self._managed_uv(conn, key):
+                    raise AuthError("new_key_incompatible_with_mode", status_code=403)
+            if max(acc["min_mode"], policy["min_mode"]) >= 3 and not hardware_binding:
+                raise AuthError("hardware_key_required", status_code=403)
+            fp = key_fingerprint(key)
+            level = "managed_inventory" if hardware_binding else "none"
             conn.execute("UPDATE accounts SET state = 'active', updated_at = ? WHERE account_id = ?", (now, account_id))
             self._revoke_all_owner_state_conn(conn, account_id, now, "console_recovery")
-            conn.execute("INSERT INTO devices (device_id, account_id, display_name, kind, state, attestation_level, hardware_binding, created_at, activated_at) VALUES (?, ?, ?, 'app_install', 'active', ?, ?, ?, ?)", (dev_id, account_id, device_name, "direct" if hardware_binding else "none", int(hardware_binding), now, now))
-            conn.execute("INSERT INTO credentials (credential_id, device_id, account_id, external_credential_id, public_key, algorithm, key_type, key_fingerprint, user_verification, attestation_level, backup_state, state, created_at, activated_at) VALUES (?, ?, ?, ?, ?, 'ES256', 'os_keystore', ?, 1, ?, 'single_device', 'active', ?, ?)", (cred_id, dev_id, account_id, f"con_{cred_id}", new_public_key_pem, fp, "direct" if hardware_binding else "none", now, now))
+            conn.execute("INSERT INTO devices (device_id, account_id, display_name, kind, state, attestation_level, hardware_binding, created_at, activated_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)", (dev_id, account_id, device_name, kind, level, int(hardware_binding), now, now))
+            conn.execute("INSERT INTO credentials (credential_id, device_id, account_id, external_credential_id, public_key, algorithm, key_type, key_fingerprint, sign_count, user_verification, attestation_level, backup_state, state, created_at, activated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'active', ?, ?)", (cred_id, dev_id, account_id, ext_id, key, algorithm, key_type, fp, sign_count, level, backup, now, now))
             conn.execute(
                 "INSERT INTO recovery_requests (recovery_request_id, account_id, basis, device_id, credential_id, key_fingerprint, revocation_scope, policy_version, created_at, expires_at, state, resolved_at) VALUES (?, ?, 'local_console', ?, ?, ?, 'revoke_all', ?, ?, ?, 'completed', ?)",
                 (rreq_id, account_id, dev_id, cred_id, fp, policy["policy_version"], now, now, now),
@@ -1006,8 +1119,6 @@ class AuthChannels:
         policy = self.store.get_server_policy()
         if not MODE_DEFAULTS[policy["min_mode"]]["new_device_access"]:
             raise AuthError("new_devices_forbidden_in_mode_4", status_code=403)
-        if MODE_DEFAULTS[policy["min_mode"]]["hardware_key_required"] and not hardware_binding:
-            raise AuthError("hardware_key_required", status_code=403)
 
         now = time.time()
         pair_id = f"pair_{secrets.token_hex(10)}"
@@ -1036,7 +1147,7 @@ class AuthChannels:
                 """,
                 (
                     pair_id, hash_secret(poll_secret, self.store.pepper), user_code,
-                    chal_bytes, self.auth.rp_id, clean_name, int(bool(hardware_binding)), now, expires_at,
+                    chal_bytes, self.auth.rp_id, clean_name, 0, now, expires_at,
                 ),
             )
         self.store.audit("app_pairing_started", "ok", extra={"pair_id": pair_id, "device_name": clean_name})
@@ -1081,8 +1192,8 @@ class AuthChannels:
                 else:
                     fp = key_fingerprint(public_key_pem)
                     conn.execute(
-                        "UPDATE app_pairing_sessions SET public_key = ?, key_fingerprint = ?, state = 'pending_approval' WHERE pair_id = ?",
-                        (public_key_pem, fp, pair_id),
+                        "UPDATE app_pairing_sessions SET public_key = ?, key_fingerprint = ?, hardware_binding = ?, state = 'pending_approval' WHERE pair_id = ?",
+                        (public_key_pem, fp, self.store.managed_hardware(conn, public_key_pem), pair_id),
                     )
                     out = {
                         "pair_id": pair_id,
@@ -1203,7 +1314,7 @@ class AuthChannels:
                     else:
                         if eff >= 3:
                             self.auth.verify_independent_second_approval_conn(
-                                conn, ctx, second_verification_id, consume_op_id=pair_id, require_owner=True, effective_mode=eff,
+                                conn, ctx, second_verification_id, consume_op_id=pair_id, candidate_public_key=row["public_key"], require_owner=True, effective_mode=eff,
                             )
                         self.auth.consume_primary_verification_mode4_conn(conn, ctx, pair_id, effective_mode=eff)
                         dev_id = f"dev_{secrets.token_hex(8)}"
@@ -1211,11 +1322,11 @@ class AuthChannels:
                         hw = bool(row["hardware_binding"])
                         conn.execute(
                             "INSERT INTO devices (device_id, account_id, display_name, kind, state, attestation_level, hardware_binding, created_at, activated_at) VALUES (?, ?, ?, 'app_install', 'active', ?, ?, ?, ?)",
-                            (dev_id, target["account_id"], row["device_name"], "direct" if hw else "none", int(hw), now, now),
+                            (dev_id, target["account_id"], row["device_name"], "managed_inventory" if hw else "none", int(hw), now, now),
                         )
                         conn.execute(
                             "INSERT INTO credentials (credential_id, device_id, account_id, external_credential_id, public_key, algorithm, key_type, key_fingerprint, user_verification, attestation_level, backup_state, state, created_at, activated_at) VALUES (?, ?, ?, ?, ?, 'ES256', 'os_keystore', ?, 1, ?, 'single_device', 'active', ?, ?)",
-                            (cred_id, dev_id, target["account_id"], f"app_{cred_id}", row["public_key"], row["key_fingerprint"], "direct" if hw else "none", now, now),
+                            (cred_id, dev_id, target["account_id"], f"app_{cred_id}", row["public_key"], row["key_fingerprint"], "managed_inventory" if hw else "none", now, now),
                         )
                         conn.execute(
                             """
@@ -1288,6 +1399,8 @@ class AuthChannels:
             sess = conn.execute("SELECT * FROM sessions WHERE session_id = ? AND state = 'active'", (ctx.session_id,)).fetchone()
             if not acc or not dev or not cred or not sess:
                 raise AuthError("context_revoked_or_inactive", status_code=401)
+            if dev["kind"] != "web_profile" or sess["auth_method"] != "webauthn_uv":
+                raise AuthError("browser_passkey_required", status_code=403)
             eff = self.auth.compute_effective_mode(policy, actor_min_mode=acc["min_mode"], action_min_mode=2, network_zone=ctx.network_zone)
             mcfg = MODE_DEFAULTS[eff]
             if acc["role"] not in mcfg["allowed_roles"]:

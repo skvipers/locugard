@@ -20,9 +20,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS managed_keys (
+    public_key BLOB PRIMARY KEY NOT NULL,
+    asset_id TEXT NOT NULL,
+    evidence_ref TEXT NOT NULL,
+    hardware INTEGER NOT NULL,
+    per_use_uv INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS server_policy (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     min_mode INTEGER NOT NULL DEFAULT 2,
@@ -445,10 +452,63 @@ class AuthStore:
             if "audience" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN audience TEXT NOT NULL DEFAULT 'locugard'")
             ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            if "uv_device_id" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN uv_device_id TEXT REFERENCES devices(device_id)")
+                conn.execute("CREATE INDEX sessions_uv_device ON sessions(uv_device_id)")
             if ver < SCHEMA_VERSION:
+                # Prior versions accepted client-reported assurance. Keep accounts,
+                # registered keys and revocations, but require a new ceremony.
+                now = time.time()
+                conn.execute("UPDATE devices SET hardware_binding=0, attestation_level='none'")
+                conn.execute("UPDATE credentials SET attestation_level='none', backup_state='unknown' WHERE key_type='passkey'")
+                conn.execute("UPDATE credentials SET attestation_level='none' WHERE key_type='os_keystore'")
+                for row in conn.execute("SELECT DISTINCT account_id FROM sessions WHERE state='active'"):
+                    self.record_revocation_event_conn(conn, "account_sessions_revoked", reason="assurance_upgrade",
+                                                      account_id=row["account_id"], occurred_at=now)
+                conn.execute("UPDATE telegram_callbacks SET state='revoked' WHERE state='issued'")
+                conn.execute("UPDATE telegram_link_requests SET state='cancelled' WHERE state IN ('issued','received')")
+                conn.execute("UPDATE sessions SET state='revoked', ended_at=?, end_reason='assurance_upgrade' WHERE state='active'", (now,))
+                conn.execute("UPDATE refresh_token_chains SET state='revoked', revoked_at=?, revocation_reason='assurance_upgrade' WHERE state='active'", (now,))
+                conn.execute("UPDATE app_pairing_sessions SET state='rejected', hardware_binding=0 WHERE state IN ('initiated','pending_approval')")
+                conn.execute("UPDATE sso_auth_codes SET state='revoked' WHERE state='issued'")
+                conn.execute("UPDATE challenges SET state='invalidated' WHERE state='issued'")
+                conn.execute("UPDATE enrollment_codes SET state='revoked' WHERE state='issued'")
+                conn.execute("UPDATE registration_requests SET state='cancelled' WHERE state='pending'")
+                conn.execute("UPDATE recovery_requests SET state='cancelled' WHERE state='pending'")
+                conn.execute("UPDATE action_approvals SET state='revoked' WHERE state IN ('pending','approved')")
+                conn.execute("UPDATE identity_verifications SET consumed_by_approval_id='assurance_upgrade' WHERE consumed_by_approval_id IS NULL")
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             now = time.time()
             conn.execute("INSERT OR IGNORE INTO server_policy (id, updated_at) VALUES (1, ?)", (now,))
+
+    def import_managed_key(self, public_key: bytes, *, asset_id: str, evidence_ref: str,
+                           hardware: bool, per_use_uv: bool) -> None:
+        """Local provisioning from an independently verified device inventory."""
+        if not public_key or not asset_id.strip() or not evidence_ref.strip() or not (hardware or per_use_uv):
+            raise ValueError("A verified key, stable asset ID, evidence reference and assurance are required")
+        with self.transaction() as conn:
+            properties = (asset_id, evidence_ref, int(hardware), int(per_use_uv))
+            prior = conn.execute("SELECT asset_id, evidence_ref, hardware, per_use_uv FROM managed_keys WHERE public_key=?",
+                                 (public_key,)).fetchone()
+            if prior:
+                if tuple(prior) != properties:
+                    raise ValueError("This key already has a different provisioning record")
+                return
+            conn.execute("INSERT INTO managed_keys (public_key,asset_id,evidence_ref,hardware,per_use_uv) VALUES (?,?,?,?,?)",
+                         (public_key, *properties))
+            if hardware:
+                conn.execute("UPDATE devices SET hardware_binding=1, attestation_level='managed_inventory' "
+                             "WHERE state='active' AND kind='app_install' AND device_id IN "
+                             "(SELECT device_id FROM credentials WHERE state='active' AND public_key=?)", (public_key,))
+                conn.execute("UPDATE credentials SET attestation_level='managed_inventory' "
+                             "WHERE state='active' AND key_type='os_keystore' AND public_key=?", (public_key,))
+        self.audit("managed_key_imported", "ok", network_zone="local_console",
+                   extra={"key_fingerprint": key_fingerprint(public_key), "asset_id": asset_id})
+
+    @staticmethod
+    def managed_hardware(conn, public_key: bytes) -> bool:
+        return conn.execute("SELECT 1 FROM managed_keys WHERE public_key=? AND hardware=1",
+                            (public_key,)).fetchone() is not None
 
     def audit(
         self,
@@ -784,17 +844,25 @@ class AuthStore:
                 "UPDATE credentials SET state = 'revoked', revoked_at = ?, revocation_reason = ? WHERE device_id = ? AND state != 'revoked'",
                 (now, reason, device_id),
             )
+            for session in conn.execute(
+                "SELECT * FROM sessions WHERE uv_device_id=? AND state='active'", (device_id,)
+            ):
+                self.record_revocation_event_conn(
+                    conn, "session_closed", reason=reason, account_id=account_id,
+                    session_id=session["session_id"], device_id=session["device_id"],
+                    audience=session["audience"], occurred_at=now,
+                )
             conn.execute(
-                "UPDATE sessions SET state = 'revoked', ended_at = ?, end_reason = ? WHERE device_id = ? AND state = 'active'",
-                (now, reason, device_id),
+                "UPDATE sessions SET state = 'revoked', ended_at = ?, end_reason = ? WHERE (device_id = ? OR uv_device_id = ?) AND state = 'active'",
+                (now, reason, device_id, device_id),
             )
             conn.execute(
                 """
                 UPDATE refresh_token_chains
                 SET state = 'revoked', revoked_at = ?, revocation_reason = ?
-                WHERE state = 'active' AND session_id IN (SELECT session_id FROM sessions WHERE device_id = ?)
+                WHERE state = 'active' AND session_id IN (SELECT session_id FROM sessions WHERE device_id = ? OR uv_device_id = ?)
                 """,
-                (now, reason, device_id),
+                (now, reason, device_id, device_id),
             )
             conn.execute(
                 """

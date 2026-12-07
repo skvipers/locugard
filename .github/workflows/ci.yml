@@ -29,7 +29,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package with [web] extra
-        run: pip install -e ".[web]"
-      - name: Run full integration and security regression suite
-        run: python -m unittest discover -s tests -v
+      - name: Build and install release wheel with web dependencies
+        run: |
+          python -m pip wheel --no-deps . -w "$RUNNER_TEMP/wheels"
+          wheel=$(find "$RUNNER_TEMP/wheels" -name 'locugard-*.whl')
+          python -m pip install "${wheel}[web]"
+      - name: Test the installed package outside the checkout
+        run: |
+          cp -r tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP"
+          python -c "import starlette, uvicorn, webauthn"
+          python -m unittest discover -s tests -v

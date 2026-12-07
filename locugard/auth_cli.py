@@ -41,7 +41,20 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--account-id", required=True)
     p_rec.add_argument("--device-name", required=True)
     p_rec.add_argument("--pubkey-pem", required=True, help="Путь к PEM-файлу нового публичного ключа")
-    p_rec.add_argument("--hardware-binding", action="store_true")
+    p_rec.add_argument("--hardware-binding", action="store_true", help=argparse.SUPPRESS)
+
+    p_web_begin = sub.add_parser("console-recover-passkey-begin", help="Start local owner recovery with a new passkey")
+    p_web_begin.add_argument("--account-id", required=True)
+    p_web_done = sub.add_parser("console-recover-passkey-complete", help="Replace the owner's old keys with the new passkey")
+    for option in ("account-id", "device-name", "challenge-id", "credential-json"):
+        p_web_done.add_argument("--" + option, required=True)
+
+    managed = sub.add_parser("import-managed-key", help="Import a key from independently verified device management records")
+    managed.add_argument("--public-key", required=True, help="Verified public key file (native PEM or WebAuthn COSE)")
+    managed.add_argument("--asset-id", required=True, help="Stable physical asset identifier in the trusted inventory")
+    managed.add_argument("--evidence-ref", required=True, help="Reference to the verified certificate or attestation record")
+    managed.add_argument("--hardware", action="store_true", help="Inventory verifies a non-exportable hardware key")
+    managed.add_argument("--per-use-uv", action="store_true", help="Inventory verifies PIN/biometric enforcement for every signature")
 
     args = parser.parse_args(argv)
     pepper_p = Path(args.pepper_path) if args.pepper_path else None
@@ -50,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     ch = AuthChannels(store, auth)
 
     try:
+        if args.cmd == "import-managed-key":
+            store.import_managed_key(Path(args.public_key).read_bytes(), asset_id=args.asset_id,
+                                     evidence_ref=args.evidence_ref, hardware=args.hardware, per_use_uv=args.per_use_uv)
+            return 0
         if args.cmd == "status":
             print(json.dumps({"initialized": store.has_active_owner_with_key()}, ensure_ascii=False))
             return 0
@@ -76,6 +93,15 @@ def main(argv: list[str] | None = None) -> int:
             ver_id = auth.create_console_verification(args.account_id, args.purpose, target_digest=args.target_digest)
             print(json.dumps({"verification_id": ver_id}, ensure_ascii=False))
             return 0
+        if args.cmd == "console-recover-passkey-begin":
+            print(json.dumps(auth.console_recover_passkey_begin(args.account_id), ensure_ascii=False))
+            return 0
+        if args.cmd == "console-recover-passkey-complete":
+            payload = json.loads(Path(args.credential_json).read_text(encoding="utf-8"))
+            result = ch.console_recover_owner(account_id=args.account_id, device_name=args.device_name,
+                                               challenge_id=args.challenge_id, passkey_registration=payload)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         if args.cmd == "console-recover":
             pub_pem = Path(args.pubkey_pem).read_bytes()
             out = ch.console_recover_owner(
@@ -86,6 +112,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
+    except (OSError, ValueError) as e:
+        print(json.dumps({"error": str(e)}, ensure_ascii=False), file=sys.stderr)
+        return 1
     except AuthError as e:
         print(json.dumps({"error": e.code}, ensure_ascii=False), file=sys.stderr)
         return 1

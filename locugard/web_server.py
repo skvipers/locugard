@@ -399,14 +399,12 @@ def create_web_app(
             ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req)
-            # LOW-03: передаём уже проверенный свежий ctx (без двойной пишущей транзакции verify_session)
             res = perm_bridge.confirm_and_execute(
                 session_token=req.cookies.get(SESSION_COOKIE),
                 peer_ip=_peer_ip(req),
                 forwarded_for=req.headers.get("x-forwarded-for"),
                 approval_id=str(body.get("approval_id", "")),
                 expected_digest=str(body.get("action_digest", "")),
-                verified_ctx=ctx,
             )
             return JSONResponse(res)
         except AuthError as e:
@@ -471,7 +469,6 @@ def create_web_app(
                 requested_role=str(body.get("requested_role", "")),
                 public_key_pem=pub_pem.encode("utf-8"),
                 signature=sig,
-                hardware_binding=bool(body.get("hardware_binding", False)),
                 source_key=_source_key(req),
             ))
         except AuthError as e:
@@ -495,7 +492,7 @@ def create_web_app(
                 challenge_id=str(body.get("challenge_id", "")),
                 device_id=str(body.get("device_id", "")),
                 signature=sig,
-                user_verified=bool(body.get("user_verified", False)),
+                passkey_assertion=body.get("passkey_assertion"),
                 peer_ip=_peer_ip(req),
                 forwarded_for=req.headers.get("x-forwarded-for"),
                 audience=str(body.get("audience") or "locugard"),
@@ -542,6 +539,7 @@ def create_web_app(
                 peer_ip=body.get("peer_ip") or _peer_ip(req),
                 forwarded_for=body.get("forwarded_for"),
                 touch_activity=bool(body.get("touch_activity", False)),
+                action_min_mode=body.get("action_min_mode", 1),
             )
             return JSONResponse(res)
         except AuthError as e:
@@ -616,7 +614,6 @@ def create_web_app(
             body = await _json_obj(req)
             return JSONResponse(ch.app_pair_start(
                 device_name=str(body.get("device_name", "Native Device")),
-                hardware_binding=bool(body.get("hardware_binding", False)),
                 source_key=_source_key(req),
             ))
         except AuthError as e:

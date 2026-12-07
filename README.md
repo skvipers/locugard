@@ -4,7 +4,9 @@
 
 LocuGard fills the gap between *"no auth because it's on my LAN"* and heavy enterprise identity providers (Keycloak, Authentik). It embeds cleanly into any Python 3.11+ service with a single SQLite database, **zero core dependencies**, and an optional Starlette/WebAuthn HTTPS layer.
 
-> **Status (`v0.3.0`):** Built-in EN/RU Web UI (`include_ui=True`, `/`, `/bootstrap`, `/enroll`, `/pair`), browser-assisted native Device Pairing (`/auth/app/pair/*` for Flutter Windows/Android), centralized Browser SSO with PKCE S256 (`/sso/authorize` + `/api/service/sso/token` for Docalaizer & internal web apps), native HTTPS API (`/auth/app/*`), and service introspection + real-time SSE revocation (`/api/service/*`). Internally red-team audited with automated integration tests covering all threat scenarios, but not yet externally audited by a third-party firm. See [SECURITY.md](SECURITY.md).
+> **Status (`v0.4.0`):** Built-in EN/RU Web UI (`include_ui=True`, `/`, `/bootstrap`, `/enroll`, `/pair`), browser-assisted native Device Pairing (`/auth/app/pair/*` for Flutter Windows/Android), centralized Browser SSO with PKCE S256 (`/sso/authorize` + `/api/service/sso/token` for Docalaizer & internal web apps), native HTTPS API (`/auth/app/*`), and service introspection + real-time SSE revocation (`/api/service/*`). Internally red-team audited with automated integration tests covering all threat scenarios, but not yet externally audited by a third-party firm. See [SECURITY.md](SECURITY.md).
+
+**Upgrading from 0.3.0:** existing sessions end on migration. An unmanaged native install needs a registered passkey on the same account. Strict-mode owners should rehearse key qualification and console access before cutover. [Upgrade and rollback guide](docs/OPERATIONS.md#upgrade-from-030-to-040).
 
 ---
 
@@ -49,7 +51,7 @@ Set a persistent 256-bit pepper (`LOCUGARD_AUTH_PEPPER` env var or a `0600` file
 python -m locugard.auth_cli --data-dir ./data --rp-id locugard.home.arpa --origin https://locugard.home.arpa:8443 bootstrap-begin --name "Alice"
 # Complete WebAuthn registration in your browser and pass the JSON response:
 python -m locugard.auth_cli --data-dir ./data --rp-id locugard.home.arpa --origin https://locugard.home.arpa:8443 bootstrap-complete \
-  --challenge-id <chal_id> --name "Alice" --device-name "Main-Laptop" --credential-json ./cred.json --hardware-binding
+  --challenge-id <chal_id> --name "Alice" --device-name "Main-Laptop" --credential-json ./cred.json
 ```
 
 ### 2. Embed in Python (Starlette / Custom App)

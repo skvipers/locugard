@@ -156,18 +156,14 @@ class AuthPermissionsBridge:
         """Шаг 5–6 P9: полная повторная проверка контекста, прав и action_digest; коммит отказов до raise (CRIT-01)."""
         from .auth_service import AuthError
 
-        ctx = verified_ctx if verified_ctx is not None else self.auth.verify_session(
-            session_token, peer_ip=peer_ip, forwarded_for=forwarded_for, action_min_mode=2,
-        )
-        if ctx.role == "readonly":
-            raise AuthError("readonly_forbidden", status_code=403)
-
         now = time.time()
         pid: int | None = None
         reject_pid: int | None = None
         err: AuthError | None = None
 
         with self.store.transaction() as conn:
+            ctx = self.auth.verify_session(session_token, peer_ip=peer_ip, forwarded_for=forwarded_for,
+                                           action_min_mode=2, _conn=conn)
             appr = conn.execute("SELECT * FROM action_approvals WHERE approval_id = ?", (approval_id,)).fetchone()
             if not appr:
                 err = AuthError("approval_not_found", status_code=404)
@@ -185,6 +181,8 @@ class AuthPermissionsBridge:
                 conn.execute("UPDATE action_approvals SET state = 'revoked', resolution_reason = 'policy_changed' WHERE approval_id = ?", (approval_id,))
                 reject_pid = int(appr["permissions_pid"]) if appr["permissions_pid"] is not None else None
                 err = AuthError("policy_changed", status_code=409)
+            elif ctx.role not in SERVER_ACTION_CATALOG.get(appr["action_type"], {"allowed_roles": ("owner",)})["allowed_roles"]:
+                err = AuthError("role_insufficient", status_code=403)
             elif appr["resource_scope"] not in ctx.granted_scopes and ctx.role != "owner":
                 conn.execute("UPDATE action_approvals SET state = 'revoked', resolution_reason = 'scope_revoked' WHERE approval_id = ?", (approval_id,))
                 reject_pid = int(appr["permissions_pid"]) if appr["permissions_pid"] is not None else None

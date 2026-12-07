@@ -78,8 +78,7 @@ python -m locugard.auth_cli \
   --challenge-id <challenge_id> \
   --name "Alice" \
   --device-name "Main-Laptop" \
-  --credential-json cred.json \
-  --hardware-binding
+  --credential-json cred.json
 ```
 
 Verify initialization (`{"initialized": true}`):
@@ -135,7 +134,7 @@ Native clients use OS-keystore ECDSA P-256 keys (Windows CNG / Android Keystore)
 3. Native client generates ECDSA P-256 keypair in OS keystore and signs the domain-separated PoP bytes:
    `utf8("locugard:app_register:{rp_id}:{enrollment_id}:") + bytes.fromhex(challenge_hex)` (SHA-256, ASN.1 DER signature, base64url or base64 encoded).
 4. **`POST /auth/app/register/submit`**
-   - Request: `{"enrollment_id", "secret", "challenge_id", "device_name", "requested_role", "public_key_pem", "signature_b64", "hardware_binding": true}`
+   - Request: `{"enrollment_id", "secret", "challenge_id", "device_name", "requested_role", "public_key_pem", "signature_b64"}`
    - Response `200`: `{"request_id": "rreq_...", "device_id": "dev_...", "credential_id": "cred_...", "key_fingerprint": "a1b2:...", "state": "pending", "expires_at": ...}`
    - Errors: `400 invalid_payload`, `401 challenge_invalid | challenge_expired | invalid_signature`, `403 role_mismatch | hardware_key_required | new_devices_forbidden_in_mode_4`, `429 rate_limited | too_many_pending_registrations`.
 5. Owner verifies `key_fingerprint` and approves `request_id` on a trusted device (`POST /api/devices/registrations/{request_id}/approve` or Web UI).
@@ -145,9 +144,9 @@ Native clients use OS-keystore ECDSA P-256 keys (Windows CNG / Android Keystore)
 1. **`POST /auth/app/login/options`**
    - Request: `{"device_id": "dev_..."}`
    - Response `200`: `{"challenge_id": "chal_...", "challenge_hex": "...", "rp_id": "locugard.home.arpa", "expires_at": ...}`
-2. Native client signs `utf8("locugard:app_login:{rp_id}:{device_id}:") + bytes.fromhex(challenge_hex)` after OS biometric/PIN verification (`user_verified: true`).
+2. Native client signs `utf8("locugard:app_login:{rp_id}:{device_id}:") + bytes.fromhex(challenge_hex)` with the registered native key. For an unmanaged key, also pass the returned `passkey_options` to the platform WebAuthn API on the configured RP. Submit the assertion for a registered passkey of the same account as `passkey_assertion`. The app and passkey sign the same single-use challenge. A guest using this path needs a passkey enrolled for that guest account. Modes 3?4 require the native key to be provisioned as hardware with per-signature UV (see OPERATIONS).
 3. **`POST /auth/app/login/verify`**
-   - Request: `{"challenge_id", "device_id", "signature_b64", "user_verified": true, "audience": "apogeus"}`
+   - Request: `{"challenge_id", "device_id", "signature_b64", "passkey_assertion": {...}, "audience": "apogeus"}`
    - Response `200`:
      ```json
      {
@@ -214,9 +213,13 @@ External application backends (such as **Apogeus** and **Docalaizer**) NEVER acc
   - Emits `event: revocation` with `data: {"seq", "event_type", "account_id", "device_id", "session_id", "audience", "reason", "occurred_at"}` immediately upon SQLite commit (`device_revoked`, `session_closed`, `account_sessions_revoked`, `account_suspended`, `refresh_reuse_detected`).
   - Apogeus keeps one persistent HTTPS SSE connection and closes any open WebSocket whose `device_id` / `session_id` / `account_id` matches the event.
 - **Catch-up / polling fallback:** `GET /api/service/revocations?since_seq=<last_seq>&limit=100` → `{"events": [...], "last_seq": N}`.
-- **Documented maximum revocation latency:**
+- **Idle connection cleanup targets:**
   - **Normal operation (SSE connected):** **≤ 1 second** (pushed immediately upon commit).
   - **Degraded operation (SSE temporarily disconnected):** **≤ 30 seconds** (recommended periodic re-introspect / catch-up poll interval on active WebSockets; hard ceiling **600 s** at `access_token` expiry).
+
+For each delivery of private data and immediately before executing a pending command, perform fresh introspection. Bind the result to the intended account, session, audience and resource. Require the current role, exact action approval and required mode. A timeout, malformed response or inactive session stops delivery/execution. The SSE and polling intervals above apply to closing idle connections.
+
+Python services can use `ServiceSessionClient(origin, audience=..., service_token=...).require_active(token, peer_ip=..., action_min_mode=...)` from `locugard.service_client`. Supply the actual client IP from trusted transport metadata. Apply resource authorization and consent to the returned context at the point of use.
 
 ---
 
@@ -225,7 +228,7 @@ External application backends (such as **Apogeus** and **Docalaizer**) NEVER acc
 Eliminates manual `enrollment_id` / PowerShell copy-paste while keeping full LocuGard invariants (OS-keystore ECDSA P-256 PoP, anti-phishing 8-char SAS `user_code`, fresh `owner` Passkey approval, Mode 3 second-approval & Mode 4 denial, and polling with zero `http://127.0.0.1` callback):
 
 1. **`POST /auth/app/pair/start`** (native app):
-   - Request: `{"device_name": "Apogeus-Windows", "hardware_binding": true}`
+   - Request: `{"device_name": "Apogeus-Windows"}`
    - Response `200`: `{"pair_id", "poll_secret", "challenge_hex", "rp_id", "user_code": "K7M2-9P4Q", "verification_url": "https://apogeus.home.arpa:8443/pair?id=pair_...", "expires_at"}` (TTL 5 min).
 2. Native app generates ECDSA P-256 keypair in OS keystore and signs `utf8("locugard:app_pair:{rp_id}:{pair_id}:") + bytes.fromhex(challenge_hex)`.
 3. **`POST /auth/app/pair/submit-key`** (native app):
@@ -259,13 +262,13 @@ Keeps a **single `LOCUGARD_ORIGIN`** (`https://apogeus.home.arpa:8443`) for Pass
 
 ## 3.5 Guest Accounts for the Apogeus App (native owner Bearer token)
 
-A guest is a regular `guest`-role account with its own OS-keystore key. The owner creates it from the app; the guest device enrolls with a one-time code and is approved by the owner. No cookies, no browser: every call below carries the owner's native `Authorization: Bearer <access_token>` (audience `apogeus`) and requires a **fresh** session (`fresh_verification_required`, HTTP 403, otherwise — re-run `/auth/app/login/verify` with `user_verified: true`).
+A guest is a regular `guest`-role account with its own OS-keystore key. The owner creates it from the app; the guest device enrolls with a one-time code and is approved by the owner. No cookies, no browser: every call below carries the owner's native `Authorization: Bearer <access_token>` (audience `apogeus`) and requires a **fresh** session (`fresh_verification_required`, HTTP 403, otherwise — re-run `/auth/app/login/verify` with a new native signature and the required UV evidence).
 
 1. **`POST /api/guest-invitations`** — create the guest account and a registration code. Request: `{"display_name": "Guest"}` (1–40 printable chars). Response `201`: `{"enrollment_id", "secret", "target_account_id": "acc_<16 hex>", "allowed_role": "guest", "expires_at"}` — code TTL 5 min, 5 invitations per hour per owner. Errors: `invalid_payload` (422), `owner_required` (403), `rate_limited` (429).
 2. **Guest device enrolls** with the existing native contract (§3.1): `POST /auth/app/register/options` `{"enrollment_id", "secret"}` → `POST /auth/app/register/submit` with `requested_role: "guest"` → `{"request_id", "device_id", "state": "pending", "key_fingerprint", "expires_at"}` (request TTL 10 min).
 3. **`GET /api/guest-accounts`** — list for the owner screen. Response `200`: `{"accounts": [{"account_id", "display_name"}], "registrations": [{"request_id", "device_id", "target_account_id", "requested_role", "key_fingerprint", "created_at", "expires_at", "state", "device_name", "device_kind", "hardware_binding"}]}` (pending guest requests only).
 4. **`POST /api/guest-registrations/{request_id}/approve`** — bind the device to the guest account. Request: `{}` (Mode 3: `{"second_verification_id": "..."}`). Errors: `registration_request_not_pending` (409), `guest_required` (403), `fresh_verification_required` (403).
-5. **Guest device logs in**: `POST /auth/app/login/options` `{"device_id"}` → `POST /auth/app/login/verify` `{"device_id", "audience": "apogeus", "challenge_id", "user_verified": true, "signature_b64"}`. The access token carries `role = "guest"`; Apogeus accepts it only on the guest chat routes (`docs/GUEST_ACCESS.md` in Apogeus).
+5. **Guest device logs in**: `POST /auth/app/login/options` `{"device_id"}` → `POST /auth/app/login/verify` `{"device_id", "audience": "apogeus", "challenge_id", "signature_b64"}`. The access token carries `role = "guest"`; Apogeus accepts it only on the guest chat routes (`docs/GUEST_ACCESS.md` in Apogeus).
 6. **`POST /api/guest-accounts/{account_id}/revoke`** — suspend the guest account: all its sessions and refresh chains are revoked, `account_suspended` is pushed to the revocation stream. Guest accounts only (`guest_required`, 403, for any other account). Request: `{}`.
 
 Guests cannot create invitations, approve registrations or revoke accounts (`owner_required`, 403).

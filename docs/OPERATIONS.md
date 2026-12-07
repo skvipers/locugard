@@ -102,5 +102,31 @@ LocuGard writes structured JSONL events to `<data_dir>/logs/auth_audit.jsonl`. R
 If a deployment or upgrade misbehaves:
 
 1. **Never bypass or disable authentication** as a "quick fix" to restore access.
-2. Stop the web listener first, restore the previous verified package version and consistent SQLite backup (if schema changed), and restart over HTTPS.
+2. Stop the listener and connected workers. Restore the matching offline snapshot only before accepting traffic or administrative changes on the candidate. After any new revocation, spent recovery code or policy change, keep the current database offline and roll forward with a corrected build. Restoring an older snapshot at that point can reactivate credentials.
 3. If an account or device is suspected compromised during an incident, revoke the device immediately via web UI or `auth_cli` (or switch `server_policy.min_mode` to `4` to isolate to owner hardware sessions only).
+
+## Upgrade from 0.3.0 to 0.4.0
+
+Stop every writer before upgrading, including older CLI processes. Take an online SQLite backup and retain its matching pepper. Rehearse on an isolated copy. The first open upgrades schema 5 to 6, ends existing sessions and pending ceremonies, and clears historical hardware claims. Account IDs, key revocations and unused recovery codes survive. Clients must sign in again.
+
+In mode 2, existing web passkeys can sign in directly. An unmanaged native installation also needs a registered passkey on its account; enroll one before cutover. For an owner already in strict mode, have an independently verified hardware key and console access ready before migration. Import the verified public key from the provisioning system on the server:
+
+```sh
+python -m locugard.auth_cli --data-dir ./data import-managed-key --public-key verified-key.pem --asset-id asset-27 --evidence-ref enrollment-239 --hardware --per-use-uv
+```
+
+The operator checks the issuing authority, validity and key-specific evidence in the managed certificate or attestation inventory. Supply the exact native PEM or WebAuthn COSE public-key bytes. Use the same asset ID for all keys on the same physical authenticator. Only specify per-use UV for a key enforcing a fresh PIN or biometric on **every signature**, including after unlock. A certificate identifying a machine alone cannot establish that property. Import is a local provisioning decision; revoke enrolled devices when trust in their evidence ends.
+
+An existing web owner can sign in with the imported single-device key. A console recovery can replace the owner's keys with a provisioned native key. Recovery with an offline code in mode 2 also supports a new passkey: pass the WebAuthn registration response for the server's confirmation challenge as `passkey_registration` to `recovery_confirm`, alongside the replacement app key's proof. The resulting device signs in through WebAuthn. Keep the listener offline if the rehearsal fails.
+
+For console recovery with a browser passkey, run `console-recover-passkey-begin --account-id <owner-id>` with the usual CLI data-dir, RP ID and origin. At that HTTPS origin, use a browser supporting WebAuthn JSON conversion. Paste the command's JSON output into the prompt opened by this DevTools snippet:
+
+```js
+const options = JSON.parse(prompt("Paste console registration JSON")).options;
+const key = await navigator.credentials.create({
+  publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options)
+});
+copy(JSON.stringify(key.toJSON()));
+```
+
+Save the copied public registration response as `cred.json`. Check the account and key before running `console-recover-passkey-complete --account-id <owner-id> --device-name <label> --challenge-id <challenge-id> --credential-json cred.json` on the local console. Completion replaces the owner's prior keys, sessions and recovery codes. Modes 3?4 still require trusted hardware evidence for the replacement key.

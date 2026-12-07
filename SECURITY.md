@@ -2,7 +2,7 @@
 
 ## Project Status
 
-LocuGard `v0.1.0` is an early open-source release. Its architecture, threat model, and Python implementation have undergone internal multi-round red-team audits and automated integration testing across all core security scenarios, **but have not yet received an independent third-party cryptographic/security audit**. Evaluate carefully before deploying in high-risk environments.
+LocuGard `v0.4.0` is an early open-source release. Its architecture, threat model, and Python implementation have undergone internal multi-round red-team audits and automated integration testing across all core security scenarios, **but have not yet received an independent third-party cryptographic/security audit**. Evaluate carefully before deploying in high-risk environments.
 
 ## Core Security Invariants
 

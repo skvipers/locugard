@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
+from tests.test_auth_scenarios import _provision, _cose_key
 from locugard.auth_channels import AuthChannels
 from locugard.auth_permissions import AuthPermissionsBridge
 from locugard.auth_service import AuthError, AuthService, resolve_network_zone
@@ -16,6 +17,14 @@ from tests.test_auth_scenarios import HAS_WEB, _gen_ec_key, _make_assert, _make_
 
 
 class TestAuditRegressionsStdlib(unittest.TestCase):
+    def test_service_check_fails_closed_when_authority_unreachable(self):
+        from unittest.mock import patch
+        from locugard.service_client import ServiceSessionClient, ServiceSessionDenied
+        client = ServiceSessionClient("https://locugard.invalid", audience="example", service_token="test")
+        with patch("http.client.HTTPSConnection.request", side_effect=TimeoutError):
+            with self.assertRaises(ServiceSessionDenied):
+                client.require_active("test", peer_ip="127.0.0.1")
+
     def test_crit02_rightmost_untrusted_xff(self) -> None:
         # Клиент подставил 192.168.10.20 слева, прокси дописал 203.0.113.5 справа
         self.assertEqual(
@@ -51,6 +60,7 @@ class TestAuditRegressionsFull(unittest.TestCase):
         self.bridge = AuthPermissionsBridge(self.store, self.auth, self.perms)
 
         self.owner_k, _ = _gen_ec_key()
+        _provision(self.store, _cose_key(self.owner_k))
         self.owner_cid = os.urandom(32)
         b = self.auth.bootstrap_owner_begin("Alice")
         boot = self.auth.bootstrap_owner_complete(
@@ -62,6 +72,78 @@ class TestAuditRegressionsFull(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_console_passkey_recovery_preserves_owner_id_and_consumes_challenge(self):
+        new_key, _ = _gen_ec_key()
+        new_id = os.urandom(32)
+        options = self.auth.console_recover_passkey_begin(self.owner_id)
+        args = dict(account_id=self.owner_id, challenge_id=options["challenge_id"], device_name="Replacement",
+                    passkey_registration=_make_reg(options["options"]["challenge"], self.origin, self.rp_id, new_key, new_id))
+        self.store.update_server_policy(min_mode=3)
+        with self.assertRaisesRegex(AuthError, "hardware_key_required"):
+            self.ch.console_recover_owner(**args)
+        self.assertTrue(self.store.has_active_owner_with_key())
+        _provision(self.store, _cose_key(new_key))
+        self.ch.console_recover_owner(**args)
+        with self.assertRaisesRegex(AuthError, "invalid_challenge"):
+            self.ch.console_recover_owner(**args)
+        opt = self.auth.login_begin()
+        result = self.auth.login_verify(challenge_id=opt["challenge_id"], peer_ip="127.0.0.1",
+            credential_payload=_make_assert(opt["options"]["challenge"], self.origin, self.rp_id, new_key, new_id, 2))
+        self.assertEqual(result["account_id"], self.owner_id)
+
+    def test_backup_eligible_without_backup_never_counts_as_hardware(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AuthStore(Path(tmp))
+            auth = AuthService(store, rp_id=self.rp_id, expected_origin=self.origin)
+            key, _ = _gen_ec_key()
+            _provision(store, _cose_key(key))
+            options = auth.bootstrap_owner_begin("Owner")
+            result = auth.bootstrap_owner_complete(
+                challenge_id=options["challenge_id"], display_name="Owner", device_name="Passkey",
+                credential_payload=_make_reg(options["options"]["challenge"], self.origin, self.rp_id,
+                                             key, os.urandom(32), backup_eligible=True),
+                hardware_binding=True,
+            )
+            self.assertFalse(store.list_devices(result["account_id"])[0]["hardware_binding"])
+
+    def test_native_passkey_proof_and_revocation_without_events(self):
+        app_key, app_pub = _gen_ec_key()
+        dev = self.ch.register_app_device_direct(account_id=self.owner_id, device_name="App",
+                                                 public_key_pem=app_pub, hardware_binding=True)
+        device_id = dev["device_id"]
+        with self.store.readonly() as conn:
+            self.assertFalse(conn.execute("SELECT hardware_binding FROM devices WHERE device_id=?",
+                                          (device_id,)).fetchone()[0])
+
+        def login(assertion_factory=None):
+            options = self.ch.app_login_begin(device_id=device_id)
+            signature = _sign_ec(app_key, f"locugard:app_login:{self.rp_id}:{device_id}:".encode()
+                                 + bytes.fromhex(options["challenge_hex"]))
+            assertion = assertion_factory(options["passkey_options"]["challenge"]) if assertion_factory else None
+            return self.ch.app_login_verify(challenge_id=options["challenge_id"], device_id=device_id,
+                                            signature=signature, user_verified=True, passkey_assertion=assertion,
+                                            peer_ip="127.0.0.1")
+
+        with self.assertRaisesRegex(AuthError, "user_verification_required"):
+            login()
+        with self.assertRaisesRegex(AuthError, "user_verification_required"):
+            login(lambda c: _make_assert(c, self.origin, self.rp_id, self.owner_k, self.owner_cid, 2, uv=False))
+        session = login(lambda c: _make_assert(c, self.origin, self.rp_id, self.owner_k, self.owner_cid, 2))
+        token = session["access_token"]
+        ctx = self.auth.verify_session(token, peer_ip="127.0.0.1")
+        executed = []
+        approval = self.bridge.request_dangerous_action(ctx, action_type="web.demo", description="Save",
+                    resource_scope=f"personal:{self.owner_id}", payload={}, run=lambda: executed.append(1))
+        web_device = next(d for d in self.store.list_devices(self.owner_id) if d["kind"] == "web_profile")
+        self.store.revoke_device_cascade(web_device["device_id"], "lost")
+        with self.assertRaises(AuthError):
+            self.bridge.confirm_and_execute(session_token=token, verified_ctx=ctx, peer_ip="127.0.0.1",
+                                            approval_id=approval["approval_id"], expected_digest=approval["action_digest"])
+        self.assertEqual(executed, [])
+        self.assertFalse(self.ch.introspect_token(access_token=token, expected_audience="locugard")["active"])
+        with self.assertRaises(AuthError):
+            self.ch.app_refresh(refresh_token=session["refresh_token"], peer_ip="127.0.0.1")
 
     def test_crit01_challenge_invalidation_and_session_expiry_commit_to_db(self) -> None:
         # Ошибка подписи в reauth_verify ОБЯЗАНА закоммитить state='invalidated' в БД!
@@ -100,6 +182,7 @@ class TestAuditRegressionsFull(unittest.TestCase):
         o_ctx = self.auth.verify_session(o_lg["session_token"], peer_ip="192.168.10.2")
         # Активируем аппаратный ключ для owner2
         p2, pub2 = _gen_ec_key()
+        _provision(self.store, pub2)
         self.ch.register_app_device_direct(account_id=o2_id, device_name="O2-HW", public_key_pem=pub2, hardware_binding=True)
         # Выпускаем recovery-коды для owner1, затем включаем режим 3
         rc_set = self.ch.generate_recovery_codes(o_ctx)
@@ -112,6 +195,7 @@ class TestAuditRegressionsFull(unittest.TestCase):
             conn.execute("INSERT INTO identity_verifications (verification_id, account_id, channel, external_identity_id, method, verified_at, assurance_level, purpose) VALUES ('ver_tg_o2', ?, 'telegram', 'ext_o2', 'telegram_bound_callback', ?, 2, 'device_enrollment')", (o2_id, now))
 
         nk, npub = _gen_ec_key()
+        _provision(self.store, npub)
         rb = self.ch.recovery_begin(account_id=self.owner_id, source_ip="192.168.10.2")
         sub = self.ch.recovery_submit_code(
             account_id=self.owner_id, recovery_code=rc_set["codes"][0], challenge_id=rb["challenge_id"],
@@ -129,6 +213,7 @@ class TestAuditRegressionsFull(unittest.TestCase):
     def test_crit07_readonly_forbidden_from_dangerous_actions_and_crit09_logout(self) -> None:
         ro_id = self.store.create_account("Viewer", "readonly")["account_id"]
         rk, rpub = _gen_ec_key()
+        _provision(self.store, rpub, hardware=False)
         rdev = self.ch.register_app_device_direct(account_id=ro_id, device_name="RO-App", public_key_pem=rpub, hardware_binding=False)
         c = self.ch.app_login_begin(device_id=rdev["device_id"])
         sig = _sign_ec(rk, f"locugard:app_login:{self.rp_id}:{rdev['device_id']}:".encode() + bytes.fromhex(c["challenge_hex"]))
