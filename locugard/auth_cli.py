@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .auth_channels import AuthChannels
-from .auth_service import AuthError, AuthService
+from .auth_service import AuthError, AuthService, approval_digest
 from .auth_store import AuthStore
 
 
@@ -34,7 +34,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ver = sub.add_parser("console-verify", help="Выдать одноразовое второе подтверждение с локальной консоли (режимы 3–4)")
     p_ver.add_argument("--account-id", required=True)
-    p_ver.add_argument("--purpose", required=True)
+    p_ver.add_argument("--purpose", default="second_approval")
+    p_ver.add_argument("--approval-json", help="Reviewed approval object returned by the protected operation")
     p_ver.add_argument("--target-digest", default=None)
 
     p_rec = sub.add_parser("console-recover", help="Аварийное восстановление owner с локальной консоли (P10)")
@@ -90,7 +91,13 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
         if args.cmd == "console-verify":
-            ver_id = auth.create_console_verification(args.account_id, args.purpose, target_digest=args.target_digest)
+            digest = args.target_digest
+            if args.approval_json:
+                intent = json.loads(Path(args.approval_json).read_text(encoding="utf-8"))
+                digest = approval_digest(intent)
+            if args.purpose == "second_approval" and not digest:
+                raise ValueError("A reviewed approval document or its digest is required")
+            ver_id = auth.create_console_verification(args.account_id, args.purpose, target_digest=digest)
             print(json.dumps({"verification_id": ver_id}, ensure_ascii=False))
             return 0
         if args.cmd == "console-recover-passkey-begin":

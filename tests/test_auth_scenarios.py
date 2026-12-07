@@ -345,7 +345,14 @@ class TestAllEightScenarios(unittest.TestCase):
         # S8b + E4: Переход в режим 3 -> попытка сменить политику одним устройством (даже после reauth) отклоняется!
         self.ch.change_server_policy(o_ctx, min_mode=3)
         o_ctx3 = self.auth.verify_session(o_login["session_token"], peer_ip="192.168.10.20")
-        ro_same = self.auth.reauth_begin(o_ctx3)
+        def required_intent(operation, *args, **kwargs):
+            with self.assertRaises(AuthError) as required:
+                operation(*args, **kwargs)
+            self.assertEqual(required.exception.code, "second_approval_required")
+            return required.exception.approval
+
+        policy_intent = required_intent(self.ch.change_server_policy, o_ctx3, min_mode=4)
+        ro_same = self.auth.reauth_begin(o_ctx3, approval=policy_intent)
         rv_same = self.auth.reauth_verify(o_ctx3, challenge_id=ro_same["challenge_id"], credential_payload=_make_assert(ro_same["options"]["challenge"], self.origin, self.rp_id, self.owner_key, self.owner_cid, 5), purpose="second_approval")
         o_ctx3 = self.auth.verify_session(o_login["session_token"], peer_ip="192.168.10.20")
         with self.assertRaises(AuthError) as cm_sync:
@@ -370,8 +377,10 @@ class TestAllEightScenarios(unittest.TestCase):
             self.ch.change_server_policy(o_ctx3, min_mode=4, second_verification_id=dev2_ctx.identity_verification_id)
         self.assertEqual(cm_login2.exception.code, "second_approval_must_not_be_login")
 
-        ro = self.auth.reauth_begin(dev2_ctx)
+        ro = self.auth.reauth_begin(dev2_ctx, approval=policy_intent)
         rv1 = self.auth.reauth_verify(dev2_ctx, challenge_id=ro["challenge_id"], credential_payload=_make_assert(ro["options"]["challenge"], self.origin, self.rp_id, dev2_k, dev2_cid, 3), purpose="second_approval")
+        with self.assertRaisesRegex(AuthError, "second_approval_target_mismatch"):
+            self.ch.change_server_policy(o_ctx3, min_mode=2, second_verification_id=rv1["verification_id"])
         self.ch.change_server_policy(o_ctx3, min_mode=4, second_verification_id=rv1["verification_id"])
         # Повторное использование того же second_verification_id запрещено!
         o_ctx4_tmp = self.auth.verify_session(o_login["session_token"], peer_ip="192.168.10.20")
@@ -389,18 +398,24 @@ class TestAllEightScenarios(unittest.TestCase):
         self.assertEqual(cm_4down.exception.code, "second_approval_required")
 
         # S7f (A4-С6): В режиме 4 одна IdentityVerification привязывается не более чем к одному ActionApproval
-        ro2 = self.auth.reauth_begin(dev2_ctx)
+        intent = required_intent(self.bridge.request_dangerous_action, o_ctx4,
+                                 action_type="web.protected_dangerous_action", description="Критичное 1",
+                                 resource_scope=f"personal:{self.owner_id}", payload={"a": 1}, run=lambda: "unused")
+        ro2 = self.auth.reauth_begin(dev2_ctx, approval=intent)
         rv2 = self.auth.reauth_verify(dev2_ctx, challenge_id=ro2["challenge_id"], credential_payload=_make_assert(ro2["options"]["challenge"], self.origin, self.rp_id, dev2_k, dev2_cid, 4), purpose="second_approval")
         self.bridge.request_dangerous_action(
             o_ctx4, action_type="web.protected_dangerous_action", description="Критичное 1", resource_scope=f"personal:{self.owner_id}",
-            payload={"a": 1}, run=lambda: "ok1", second_verification_id=rv2["verification_id"], critical=True,
+            payload={"a": 1}, run=lambda: "ok1", second_verification_id=rv2["verification_id"], approval_id=intent["parameters"]["request_id"], critical=True,
         )
-        ro3 = self.auth.reauth_begin(dev2_ctx)
+        intent = required_intent(self.bridge.request_dangerous_action, o_ctx4,
+                                 action_type="web.protected_dangerous_action", description="Критичное 2",
+                                 resource_scope=f"personal:{self.owner_id}", payload={"a": 2}, run=lambda: "unused")
+        ro3 = self.auth.reauth_begin(dev2_ctx, approval=intent)
         rv3 = self.auth.reauth_verify(dev2_ctx, challenge_id=ro3["challenge_id"], credential_payload=_make_assert(ro3["options"]["challenge"], self.origin, self.rp_id, dev2_k, dev2_cid, 5), purpose="second_approval")
         with self.assertRaises(AuthError) as cm_reuse_ver:
             self.bridge.request_dangerous_action(
                 o_ctx4, action_type="web.protected_dangerous_action", description="Критичное 2", resource_scope=f"personal:{self.owner_id}",
-                payload={"a": 2}, run=lambda: "ok2", second_verification_id=rv3["verification_id"], critical=True,
+                payload={"a": 2}, run=lambda: "ok2", second_verification_id=rv3["verification_id"], approval_id=intent["parameters"]["request_id"], critical=True,
             )
         self.assertEqual(cm_reuse_ver.exception.code, "mode_4_verification_already_used")
 
@@ -408,7 +423,9 @@ class TestAllEightScenarios(unittest.TestCase):
         ro_o = self.auth.reauth_begin(o_ctx4)
         self.auth.reauth_verify(o_ctx4, challenge_id=ro_o["challenge_id"], credential_payload=_make_assert(ro_o["options"]["challenge"], self.origin, self.rp_id, self.owner_key, self.owner_cid, 6))
         o_ctx4_fresh = self.auth.verify_session(o_login["session_token"], peer_ip="192.168.10.20")
-        con_ver = self.auth.create_console_verification(self.owner_id, "policy_change")
+        from locugard.auth_service import approval_digest
+        intent = required_intent(self.ch.change_server_policy, o_ctx4_fresh, min_mode=2)
+        con_ver = self.auth.create_console_verification(self.owner_id, "second_approval", target_digest=approval_digest(intent))
         self.ch.change_server_policy(o_ctx4_fresh, min_mode=2, second_verification_id=con_ver)
 
         # P10 в режиме 2: сбой доставки уведомления НЕ откатывает recovery; старые сессии и ВСЕ оставшиеся коды отзываются!

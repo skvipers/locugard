@@ -17,6 +17,21 @@ from tests.test_auth_scenarios import HAS_WEB, _gen_ec_key, _make_assert, _make_
 
 
 class TestAuditRegressionsStdlib(unittest.TestCase):
+    def test_revocation_pages_preserve_visible_events_and_global_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AuthStore(Path(tmp) / "data")
+            with store.transaction() as conn:
+                seqs = [store.record_revocation_event_conn(conn, "session_closed", reason="test", audience=aud)
+                        for aud in ("other", "other", "mine", None, "mine")]
+            cursor = 0
+            seen = []
+            for _ in range(3):
+                page = store.list_revocation_events(since_seq=cursor, limit=1, allowed_audiences={"mine"})
+                cursor = page[0]["seq"]
+                seen.append(cursor)
+            self.assertEqual(seen, seqs[2:])
+            self.assertFalse(store.list_revocation_events(since_seq=cursor, allowed_audiences={"mine"}))
+
     def test_service_check_fails_closed_when_authority_unreachable(self):
         from unittest.mock import patch
         from locugard.service_client import ServiceSessionClient, ServiceSessionDenied
@@ -72,6 +87,70 @@ class TestAuditRegressionsFull(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def owner_session(self):
+        options = self.auth.login_begin()
+        result = self.auth.login_verify(challenge_id=options["challenge_id"], peer_ip="127.0.0.1",
+            credential_payload=_make_assert(options["options"]["challenge"], self.origin, self.rp_id,
+                                            self.owner_k, self.owner_cid, 2))
+        token = result["session_token"]
+        return token, self.auth.verify_browser_session(token, peer_ip="127.0.0.1")
+
+    def test_recovery_code_rotation_rechecks_context_before_revoking_old_set(self):
+        _, ctx = self.owner_session()
+        issued = self.ch.generate_recovery_codes(ctx)
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE accounts SET role='member' WHERE account_id=?", (ctx.account_id,))
+        with self.assertRaisesRegex(AuthError, "owner_required"):
+            self.ch.generate_recovery_codes(ctx)
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE accounts SET role='owner' WHERE account_id=?", (ctx.account_id,))
+        self.store.update_server_policy(min_mode=3)
+        with self.assertRaisesRegex(AuthError, "second_approval_required"):
+            self.ch.generate_recovery_codes(ctx)
+        self.store.revoke_device_cascade(ctx.device_id, "lost")
+        with self.assertRaises(AuthError):
+            self.ch.generate_recovery_codes(ctx)
+        with self.store.readonly() as conn:
+            rows = conn.execute("SELECT set_id FROM recovery_codes WHERE state='active'").fetchall()
+        self.assertEqual([r[0] for r in rows], [issued["set_id"]] * 10)
+
+    def test_dispatch_outcome_is_recorded_after_callback_and_never_retried(self):
+        from unittest.mock import patch
+        token, ctx = self.owner_session()
+
+        def run():
+            with self.store.readonly() as conn:
+                row = conn.execute("SELECT state,executed_at FROM action_approvals WHERE approval_id=?",
+                                   (approval["approval_id"],)).fetchone()
+            self.assertEqual(tuple(row), ("executing", None))
+            return "done"
+
+        def request():
+            return self.bridge.request_dangerous_action(ctx, action_type="web.demo", description="Save",
+                resource_scope=f"personal:{self.owner_id}", payload={}, run=run)
+
+        def confirm(approval):
+            return self.bridge.confirm_and_execute(session_token=token, peer_ip="127.0.0.1",
+                approval_id=approval["approval_id"], expected_digest=approval["action_digest"])
+
+        for expected in ("executed", "failed", "unknown"):
+            approval = request()
+            if expected == "failed":
+                self.perms.pending.clear()  # a restarted local dispatcher has no pending callback
+            if expected == "unknown":
+                with patch.object(self.perms, "confirm", side_effect=RuntimeError("dispatcher disconnected")):
+                    with self.assertRaises(RuntimeError):
+                        confirm(approval)
+            else:
+                confirm(approval)
+            with self.store.readonly() as conn:
+                state, finished = conn.execute("SELECT state,executed_at FROM action_approvals WHERE approval_id=?",
+                                               (approval["approval_id"],)).fetchone()
+            self.assertEqual(state, expected)
+            self.assertEqual(finished is not None, expected == "executed")
+            with self.assertRaises(AuthError):
+                confirm(approval)
 
     def test_console_passkey_recovery_preserves_owner_id_and_consumes_challenge(self):
         new_key, _ = _gen_ec_key()
@@ -132,6 +211,8 @@ class TestAuditRegressionsFull(unittest.TestCase):
         session = login(lambda c: _make_assert(c, self.origin, self.rp_id, self.owner_k, self.owner_cid, 2))
         token = session["access_token"]
         ctx = self.auth.verify_session(token, peer_ip="127.0.0.1")
+        with self.assertRaisesRegex(AuthError, "browser_session_required"):
+            self.auth.verify_browser_session(token, peer_ip="127.0.0.1")
         executed = []
         approval = self.bridge.request_dangerous_action(ctx, action_type="web.demo", description="Save",
                     resource_scope=f"personal:{self.owner_id}", payload={}, run=lambda: executed.append(1))
@@ -209,6 +290,22 @@ class TestAuditRegressionsFull(unittest.TestCase):
                 origin=self.origin, second_verification_id="ver_tg_o2",
             )
         self.assertEqual(cm.exception.code, "second_approval_channel_forbidden")
+
+        kwargs = dict(recovery_request_id=sub["recovery_request_id"], confirm_signature=_sign_ec(nk, cmsg),
+                      origin=self.origin)
+        with self.assertRaises(AuthError) as required:
+            self.ch.recovery_confirm(**kwargs)
+        from locugard.auth_service import approval_digest
+        intent = required.exception.approval
+        wrong = self.auth.create_console_verification(o2_id, "second_approval",
+                    target_digest=approval_digest(dict(intent, request_id="other")))
+        with self.assertRaisesRegex(AuthError, "second_approval_target_mismatch"):
+            self.ch.recovery_confirm(**kwargs, second_verification_id=wrong)
+        ordinary = self.auth.create_console_verification(o2_id, "login", target_digest=approval_digest(intent))
+        with self.assertRaisesRegex(AuthError, "second_approval_target_mismatch"):
+            self.ch.recovery_confirm(**kwargs, second_verification_id=ordinary)
+        valid = self.auth.create_console_verification(o2_id, "second_approval", target_digest=approval_digest(intent))
+        self.assertEqual(self.ch.recovery_confirm(**kwargs, second_verification_id=valid)["state"], "completed")
 
     def test_crit07_readonly_forbidden_from_dangerous_actions_and_crit09_logout(self) -> None:
         ro_id = self.store.create_account("Viewer", "readonly")["account_id"]

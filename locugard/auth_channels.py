@@ -20,6 +20,8 @@ from .auth_service import (
     AuthError,
     AuthService,
     VerifiedContext,
+    approval_digest,
+    approval_intent,
     extract_client_ip,
     resolve_network_zone,
 )
@@ -602,7 +604,8 @@ class AuthChannels:
                 err = AuthError("policy_changed", status_code=409)
             else:
                 if ctx.effective_mode >= 3:
-                    self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=link_id, require_owner=(ctx.role == "owner"))
+                    intent = approval_intent(ctx, "telegram_link", link_id=link_id, subject=req["telegram_subject"])
+                    self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=link_id, intent=intent, require_owner=(ctx.role == "owner"))
                 self.auth.consume_primary_verification_mode4_conn(conn, ctx, link_id)
                 # MED-02: каскадный отзыв прежней привязки и её callback/одобрений
                 old_ids = [r["identity_id"] for r in conn.execute("SELECT identity_id FROM external_identities WHERE account_id = ? AND provider = 'telegram' AND state = 'active'", (ctx.account_id,)).fetchall()]
@@ -733,7 +736,12 @@ class AuthChannels:
             cur_policy = {**cur, "allowed_networks": json.loads(cur["allowed_networks_json"]), "telegram_approval_enabled": bool(cur["telegram_approval_enabled"])}
             eff = self.auth.compute_effective_mode(cur_policy, actor_min_mode=actor["min_mode"], action_min_mode=2, network_zone=ctx.network_zone)
             if eff >= 3:
-                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=op_id, require_owner=True, expected_target_digest=target_digest, effective_mode=eff)
+                intent = approval_intent(
+                    ctx, "policy_change", min_mode=min_mode, outside_lan_behavior=outside_lan_behavior,
+                    telegram_approval_enabled=telegram_approval_enabled, session_ttl_s=session_ttl_s,
+                    idle_ttl_s=idle_ttl_s,
+                )
+                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=op_id, require_owner=True, intent=intent, effective_mode=eff)
             self.auth.consume_primary_verification_mode4_conn(conn, ctx, op_id, effective_mode=eff)
 
             new_ver = cur["policy_version"] + 1
@@ -783,7 +791,8 @@ class AuthChannels:
                 raise AuthError("account_not_found", status_code=404)
             eff = self.auth.compute_effective_mode(policy, actor_min_mode=actor["min_mode"], target_min_mode=cur["min_mode"], action_min_mode=2, network_zone=ctx.network_zone)
             if eff >= 3:
-                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=op_id, require_owner=True, expected_target_digest=target_digest, effective_mode=eff)
+                intent = approval_intent(ctx, "role_change", target=target_account_id, role=new_role)
+                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=op_id, require_owner=True, intent=intent, effective_mode=eff)
             self.auth.consume_primary_verification_mode4_conn(conn, ctx, op_id, effective_mode=eff)
             if cur["role"] == "owner" and cur["state"] == "active" and new_role != "owner":
                 if self.store.count_active_owners(conn, require_active_key=True) <= 1:
@@ -814,7 +823,8 @@ class AuthChannels:
                 raise AuthError("guest_required", status_code=403)
             eff = self.auth.compute_effective_mode(policy, actor_min_mode=actor["min_mode"], target_min_mode=cur["min_mode"], action_min_mode=2, network_zone=ctx.network_zone)
             if cur["role"] == "owner" and eff >= 3:
-                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=op_id, require_owner=True, expected_target_digest=target_digest, effective_mode=eff)
+                intent = approval_intent(ctx, "suspend", target=target_account_id)
+                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=op_id, require_owner=True, intent=intent, effective_mode=eff)
             self.auth.consume_primary_verification_mode4_conn(conn, ctx, op_id, effective_mode=eff)
             if cur["role"] == "owner" and cur["state"] == "active" and self.store.count_active_owners(conn, require_active_key=True) <= 1:
                 raise AuthError("last_owner_invariant", status_code=409)
@@ -831,15 +841,17 @@ class AuthChannels:
     # =========================================================================
 
     def generate_recovery_codes(self, ctx: VerifiedContext, *, second_verification_id: str | None = None, target_digest: str | None = None) -> dict[str, Any]:
-        if ctx.role != "owner":
-            raise AuthError("owner_required", status_code=403)
-        if not self.auth.is_fresh(ctx):
-            raise AuthError("fresh_verification_required", status_code=403)
         set_id, now = f"rset_{secrets.token_hex(6)}", time.time()
         raw_codes: list[str] = []
         with self.store.transaction() as conn:
+            ctx = self.auth.recheck_context(conn, ctx)
+            if ctx.role != "owner":
+                raise AuthError("owner_required", status_code=403)
+            if not self.auth.is_fresh(ctx):
+                raise AuthError("fresh_verification_required", status_code=403)
             if ctx.effective_mode >= 3:
-                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=set_id, require_owner=True, expected_target_digest=target_digest)
+                intent = approval_intent(ctx, "recovery_codes")
+                self.auth.verify_independent_second_approval_conn(conn, ctx, second_verification_id, consume_op_id=set_id, require_owner=True, intent=intent)
             self.auth.consume_primary_verification_mode4_conn(conn, ctx, set_id)
             conn.execute("UPDATE recovery_codes SET state = 'revoked', revoked_at = ? WHERE account_id = ? AND state = 'active'", (now, ctx.account_id))
             for _ in range(10):
@@ -963,8 +975,11 @@ class AuthChannels:
                         err = AuthError("new_key_incompatible_with_mode", status_code=403)
                     else:
                         if eff == 3:
+                            intent = {"operation": "recover_owner", "account_id": acc["account_id"],
+                                      "request_id": recovery_request_id, "scope": rreq["revocation_scope"],
+                                      "key_fingerprint": rreq["key_fingerprint"], "policy_version": rreq["policy_version"]}
                             if not second_verification_id:
-                                err = AuthError("second_owner_approval_required", status_code=403)
+                                err = AuthError("second_owner_approval_required", status_code=403, approval=intent)
                             else:
                                 info = self.auth.verify_verification_active_conn(conn, second_verification_id, require_owner=True)
                                 ver2 = info["ver"]
@@ -975,6 +990,8 @@ class AuthChannels:
                                     err = AuthError("second_owner_must_be_other_owner", status_code=403)
                                 elif ver2["consumed_by_approval_id"] is not None:
                                     err = AuthError("second_approval_already_used", status_code=403)
+                                elif ver2["purpose"] != "second_approval" or ver2["target_digest"] != approval_digest(intent):
+                                    err = AuthError("second_approval_target_mismatch", status_code=403)
                                 elif (now - ver2["verified_at"]) > MODE_DEFAULTS[3]["freshness_ttl_s"]:
                                     err = AuthError("second_approval_stale", status_code=403)
                                 elif ver2["channel"] != "local_console" and not info["dev"]["hardware_binding"]:
@@ -1020,8 +1037,10 @@ class AuthChannels:
                              self.auth._backup_state(registration), rreq["credential_id"]))
                 conn.execute("UPDATE recovery_requests SET key_fingerprint=? WHERE recovery_request_id=?", (replacement_fp, recovery_request_id))
             if err is None:
-                if second_verification_id:
-                    conn.execute("UPDATE identity_verifications SET consumed_by_approval_id = ? WHERE verification_id = ? AND consumed_by_approval_id IS NULL", (recovery_request_id, second_verification_id))
+                if eff == 3:
+                    consumed = conn.execute("UPDATE identity_verifications SET consumed_by_approval_id = ? WHERE verification_id = ? AND consumed_by_approval_id IS NULL", (recovery_request_id, second_verification_id))
+                    if consumed.rowcount != 1:
+                        raise AuthError("second_approval_already_used", status_code=403)
                 conn.execute("UPDATE challenges SET state = 'consumed', attempt_count = 1, consumed_at = ? WHERE challenge_id = ?", (now, chal["challenge_id"]))
                 # Полный каскадный отзыв всего старого (CRIT-06)
                 self._revoke_all_owner_state_conn(conn, acc["account_id"], now, "recovery_completed", keep_device_id=rreq["device_id"], keep_cred_id=rreq["credential_id"], keep_rreq_id=recovery_request_id)
@@ -1313,8 +1332,9 @@ class AuthChannels:
                         err = AuthError("hardware_key_required", status_code=403)
                     else:
                         if eff >= 3:
+                            intent = approval_intent(ctx, "pair", pair_id=pair_id, target=tgt_id, fingerprint=row["key_fingerprint"])
                             self.auth.verify_independent_second_approval_conn(
-                                conn, ctx, second_verification_id, consume_op_id=pair_id, candidate_public_key=row["public_key"], require_owner=True, effective_mode=eff,
+                                conn, ctx, second_verification_id, consume_op_id=pair_id, intent=intent, candidate_public_key=row["public_key"], require_owner=True, effective_mode=eff,
                             )
                         self.auth.consume_primary_verification_mode4_conn(conn, ctx, pair_id, effective_mode=eff)
                         dev_id = f"dev_{secrets.token_hex(8)}"

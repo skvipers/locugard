@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import time
 from typing import Any, Callable
 
+from .auth_service import approval_intent
 from .auth_store import AuthStore
 from .permissions_adapter import Action, Level, Outcome, Risk
 
@@ -47,6 +49,7 @@ class AuthPermissionsBridge:
         payload: dict[str, Any],
         run: Callable[[], str],
         second_verification_id: str | None = None,
+        approval_id: str | None = None,
         critical: bool | None = None,
     ) -> dict[str, Any]:
         from .auth_service import AuthError
@@ -80,7 +83,10 @@ class AuthPermissionsBridge:
             raise AuthError("rate_limited", status_code=429)
 
         digest = compute_action_digest(action_type, resource_scope, payload)
-        approval_id = f"appr_{secrets.token_hex(8)}"
+        if approval_id is None:
+            approval_id = f"appr_{secrets.token_hex(8)}"
+        elif not second_verification_id or not isinstance(approval_id, str) or not re.fullmatch(r"appr_[0-9a-f]{16}", approval_id):
+            raise AuthError("invalid_approval_id", status_code=400)
         now = time.time()
         expires_at = now + APPROVAL_TTL_S
 
@@ -95,8 +101,12 @@ class AuthPermissionsBridge:
                 if pending_cnt >= MAX_PENDING_APPROVALS_PER_SESSION:
                     raise AuthError("too_many_pending_approvals", status_code=429)
                 if ctx.effective_mode >= 3 and is_critical:
+                    intent = approval_intent(ctx, "action", request_id=approval_id, action_type=action_type,
+                                             scope=resource_scope, payload=payload, action_digest=digest,
+                                             critical=is_critical, description=description)
                     self.auth.verify_independent_second_approval_conn(
-                        conn, ctx, second_verification_id, consume_op_id=approval_id, require_owner=(ctx.role == "owner"),
+                        conn, ctx, second_verification_id, consume_op_id=approval_id,
+                        intent=intent, require_owner=(ctx.role == "owner"),
                     )
                 self.auth.consume_primary_verification_mode4_conn(conn, ctx, approval_id)
 
@@ -202,8 +212,8 @@ class AuthPermissionsBridge:
             if err is None:
                 pid = int(appr["permissions_pid"]) if appr["permissions_pid"] is not None else None
                 conn.execute(
-                    "UPDATE action_approvals SET state = 'executed', approved_at = ?, executed_at = ? WHERE approval_id = ? AND state = 'pending'",
-                    (now, now, approval_id),
+                    "UPDATE action_approvals SET state = 'executing', approved_at = ? WHERE approval_id = ? AND state = 'pending'",
+                    (now, approval_id),
                 )
 
         if err is not None:
@@ -217,9 +227,23 @@ class AuthPermissionsBridge:
             raise err
 
         assert pid is not None
-        outcome = self.permissions.confirm(pid, always=False)
+        try:
+            outcome = self.permissions.confirm(pid, always=False)
+        except Exception:
+            with self.store.transaction() as conn:
+                conn.execute("UPDATE action_approvals SET state='unknown', resolution_reason='dispatcher_exception' "
+                             "WHERE approval_id=? AND state='executing'", (approval_id,))
+            self.store.audit("action_execution_unknown", "failed", reason_code="dispatcher_exception",
+                             account_id=ctx.account_id, session_id=ctx.session_id, extra={"approval_id": approval_id})
+            raise
+        succeeded = outcome.status in ("done", "reported")
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE action_approvals SET state=?, executed_at=?, resolution_reason=? "
+                         "WHERE approval_id=? AND state='executing'",
+                         ("executed" if succeeded else "failed", time.time() if succeeded else None,
+                          None if succeeded else "dispatcher_failed", approval_id))
         self.store.audit(
-            "action_executed", "ok" if outcome.status in ("done", "reported") else "failed",
+            "action_executed" if succeeded else "action_execution_failed", "ok" if succeeded else "failed",
             account_id=ctx.account_id, device_id=ctx.device_id, session_id=ctx.session_id,
             network_zone=ctx.network_zone, policy_version=ctx.policy_version,
             extra={"approval_id": approval_id, "action_digest": expected_digest, "outcome_status": outcome.status},

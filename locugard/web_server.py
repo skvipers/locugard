@@ -173,7 +173,10 @@ def create_web_app(
             raise
 
     def _err(e: AuthError) -> JSONResponse:
-        return JSONResponse({"error": e.code}, status_code=e.status_code)
+        payload = {"error": e.code}
+        if e.approval is not None:
+            payload["approval"] = e.approval
+        return JSONResponse(payload, status_code=e.status_code)
 
     async def login_options(req: Request) -> JSONResponse:
         try:
@@ -214,16 +217,17 @@ def create_web_app(
     async def reauth_options(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
-            return JSONResponse(auth.reauth_begin(ctx))
+            body = await _json_obj(req, allow_empty=True)
+            return JSONResponse(auth.reauth_begin(ctx, approval=body.get("approval")))
         except AuthError as e:
             return _err(e)
 
     async def reauth_verify(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req)
             cred = body.get("credential")
@@ -231,7 +235,7 @@ def create_web_app(
                 raise AuthError("invalid_payload", status_code=400)
             return JSONResponse(auth.reauth_verify(
                 ctx, challenge_id=str(body.get("challenge_id", "")), credential_payload=cred,
-                purpose=str(body.get("purpose", "reauth")), target_digest=body.get("target_digest"),
+                purpose=body.get("purpose"), target_digest=body.get("target_digest"),
             ))
         except AuthError as e:
             return _err(e)
@@ -294,7 +298,7 @@ def create_web_app(
     async def create_enrollment(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req, allow_empty=True)
             return JSONResponse(auth.create_enrollment_code(ctx, target_account_id=str(body.get("target_account_id") or ctx.account_id)))
@@ -331,7 +335,7 @@ def create_web_app(
     async def approve_registration(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req, allow_empty=True)
             return JSONResponse(auth.approve_registration(
@@ -344,7 +348,7 @@ def create_web_app(
     async def revoke_device(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             auth.revoke_device(ctx, device_id=req.path_params["device_id"])
             return JSONResponse({"status": "revoked", "device_id": req.path_params["device_id"]})
@@ -353,7 +357,7 @@ def create_web_app(
 
     async def protected_profile(req: Request) -> JSONResponse:
         try:
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"), action_min_mode=1)
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"), action_min_mode=1)
             acc = auth.store.get_account(ctx.account_id)
             return JSONResponse({
                 "account_id": ctx.account_id,
@@ -369,7 +373,7 @@ def create_web_app(
     async def dangerous_action_request(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req)
             target = str(body.get("target", ""))
@@ -387,6 +391,7 @@ def create_web_app(
                 resource_scope=f"personal:{ctx.account_id}",
                 payload={"target": target, "note": note},
                 run=_do_run,
+                approval_id=body.get("approval_id"),
                 second_verification_id=body.get("second_verification_id"),
             )
             return JSONResponse(res)
@@ -396,7 +401,7 @@ def create_web_app(
     async def dangerous_action_confirm(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req)
             res = perm_bridge.confirm_and_execute(
@@ -412,7 +417,7 @@ def create_web_app(
 
     async def list_devices_ep(req: Request) -> JSONResponse:
         try:
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"), action_min_mode=1)
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"), action_min_mode=1)
             devices = auth.store.list_devices(None if ctx.role == "owner" else ctx.account_id)
             return JSONResponse({"devices": devices})
         except AuthError as e:
@@ -420,7 +425,7 @@ def create_web_app(
 
     async def list_registrations_ep(req: Request) -> JSONResponse:
         try:
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             if ctx.role != "owner":
                 raise AuthError("owner_required", status_code=403)
             return JSONResponse({"requests": auth.store.list_registration_requests(state="pending")})
@@ -430,7 +435,7 @@ def create_web_app(
     async def gen_recovery_codes_ep(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req, allow_empty=True)
             return JSONResponse(ch.generate_recovery_codes(
@@ -554,7 +559,7 @@ def create_web_app(
             except ValueError:
                 raise AuthError("invalid_payload", status_code=400)
             events = auth.store.list_revocation_events(since_seq=since_seq, limit=limit, allowed_audiences=allowed_auds)
-            last_seq = events[-1]["seq"] if events else max(since_seq, auth.store.latest_revocation_seq())
+            last_seq = events[-1]["seq"] if events else since_seq
             return JSONResponse({"events": events, "last_seq": last_seq})
         except AuthError as e:
             return _err(e)
@@ -600,7 +605,7 @@ def create_web_app(
 
     async def list_accounts_ep(req: Request) -> JSONResponse:
         try:
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             if ctx.role != "owner":
                 raise AuthError("owner_required", status_code=403)
             return JSONResponse({"accounts": auth.store.list_accounts(active_only=True)})
@@ -647,7 +652,7 @@ def create_web_app(
 
     async def pair_inspect_ep(req: Request) -> JSONResponse:
         try:
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             return JSONResponse(ch.app_pair_inspect(ctx, pair_id=req.path_params["pair_id"]))
         except AuthError as e:
             return _err(e)
@@ -655,7 +660,7 @@ def create_web_app(
     async def pair_approve_ep(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req)
             return JSONResponse(ch.app_pair_approve(
@@ -671,7 +676,7 @@ def create_web_app(
     async def pair_reject_ep(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             return JSONResponse(ch.app_pair_reject(ctx, pair_id=req.path_params["pair_id"]))
         except AuthError as e:
@@ -713,7 +718,7 @@ def create_web_app(
     async def sso_approve_ep(req: Request) -> JSONResponse:
         try:
             _check_origin(req)
-            ctx = auth.verify_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
+            ctx = auth.verify_browser_session(req.cookies.get(SESSION_COOKIE), peer_ip=_peer_ip(req), forwarded_for=req.headers.get("x-forwarded-for"))
             _verify_csrf_audited(ctx.session_id, req)
             body = await _json_obj(req)
             client_id = str(body.get("client_id", "")).strip()

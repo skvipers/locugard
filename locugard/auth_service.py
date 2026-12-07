@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
+import hashlib
 import hmac
 import ipaddress
 import json
 import secrets
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .auth_ratelimit import RateLimiter
@@ -30,9 +31,20 @@ MODE_DEFAULTS: dict[int, dict[str, Any]] = {
 }
 
 
+def approval_digest(intent: dict[str, Any]) -> str:
+    encoded = json.dumps(intent, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def approval_intent(ctx, operation: str, **parameters) -> dict[str, Any]:
+    return {"operation": operation, "account_id": ctx.account_id, "session_id": ctx.session_id,
+            "policy_version": ctx.policy_version, "parameters": parameters}
+
+
 class AuthError(Exception):
-    def __init__(self, code: str, status_code: int = 401):
+    def __init__(self, code: str, status_code: int = 401, *, approval: dict | None = None):
         super().__init__(code)
+        self.approval = approval
         self.code = code
         self.status_code = status_code
 
@@ -58,6 +70,9 @@ class VerifiedContext:
     absolute_expires_at: float | None = None
     idle_expires_at: float | None = None
     access_token_expires_at: float | None = None
+    _token_generation: str = field(default="", repr=False)
+    _peer_ip: str | None = field(default=None, repr=False)
+    _forwarded_for: str | None = field(default=None, repr=False)
 
 
 def _in_cidr(ip: Any, cidr: str) -> bool:
@@ -203,12 +218,12 @@ class AuthService:
         candidate_device_id: str | None = None,
         candidate_public_key: bytes | None = None,
         require_owner: bool = True,
-        expected_target_digest: str | None = None,
+        intent: dict[str, Any],
         effective_mode: int | None = None,
     ) -> dict[str, Any]:
         """Атомарная проверка и одноразовое расходование second_verification_id внутри транзакции (CRIT-05)."""
         if not second_verification_id:
-            raise AuthError("second_approval_required", status_code=403)
+            raise AuthError("second_approval_required", status_code=403, approval=intent)
         now = time.time()
         eff = max(effective_mode or ctx.effective_mode, 3)
         info = self.verify_verification_active_conn(conn, second_verification_id, require_owner=require_owner)
@@ -219,7 +234,7 @@ class AuthService:
             raise AuthError("second_approval_stale", status_code=403)
         if ver2["purpose"] == "login":
             raise AuthError("second_approval_must_not_be_login", status_code=403)
-        if expected_target_digest is not None and ver2["target_digest"] != expected_target_digest:
+        if ver2["purpose"] != "second_approval" or ver2["target_digest"] != approval_digest(intent):
             raise AuthError("second_approval_target_mismatch", status_code=403)
         if ver2["channel"] != "local_console":
             if ver2["channel"] not in ("web", "app"):
@@ -477,7 +492,7 @@ class AuthService:
             if err is None:
                 if old_session_token:
                     conn.execute(
-                        "UPDATE sessions SET state = 'closed', ended_at = ?, end_reason = 'replaced_by_new_login' WHERE session_token_hash = ? AND state = 'active'",
+                        "UPDATE sessions SET state = 'closed', ended_at = ?, end_reason = 'replaced_by_new_login' WHERE session_token_hash = ? AND state = 'active' AND audience='locugard' AND auth_method IN ('webauthn_uv','webauthn_no_uv')",
                         (now, hash_secret(old_session_token, self.store.pepper)),
                     )
                 ver_id, sess_id = f"ver_{secrets.token_hex(8)}", f"sess_{secrets.token_hex(8)}"
@@ -505,9 +520,15 @@ class AuthService:
         self.store.audit("login_succeeded", "ok", account_id=out["account_id"], device_id=out["device_id"], session_id=out["session_id"], network_zone=zone, policy_version=policy["policy_version"])
         return out
 
-    def reauth_begin(self, ctx: VerifiedContext) -> dict[str, Any]:
+    def reauth_begin(self, ctx: VerifiedContext, *, approval: dict | None = None) -> dict[str, Any]:
         if not self.rl.allow(f"reauth_chal:{ctx.account_id}", 30, 60):
             raise AuthError("rate_limited", status_code=429)
+        if approval is not None and (not isinstance(approval, dict) or not isinstance(approval.get("operation"), str)):
+            raise AuthError("invalid_approval", status_code=400)
+        try:
+            digest = approval_digest(approval) if approval is not None else None
+        except (ValueError, TypeError) as exc:
+            raise AuthError("invalid_approval", status_code=400) from exc
         webauthn, b64u_to_bytes, _, _, CredDesc, UVReq = _require_webauthn()
         chal_bytes, chal_id, now = secrets.token_bytes(32), f"chal_{secrets.token_hex(12)}", time.time()
         with self.store.transaction() as conn:
@@ -515,15 +536,15 @@ class AuthService:
             if not cred:
                 raise AuthError("credential_inactive", status_code=401)
             conn.execute(
-                "INSERT INTO challenges (challenge_id, purpose, account_id, device_id, credential_id, challenge_bytes, origin, rp_id, issued_at, expires_at, state) VALUES (?, 'reauth', ?, ?, ?, ?, ?, ?, ?, ?, 'issued')",
-                (chal_id, ctx.account_id, ctx.device_id, ctx.credential_id, chal_bytes, self.expected_origin, self.rp_id, now, now + CHALLENGE_TTL_S),
+                "INSERT INTO challenges (challenge_id, purpose, account_id, device_id, credential_id, approval_digest, reauth_session_id, challenge_bytes, origin, rp_id, issued_at, expires_at, state) VALUES (?, 'reauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued')",
+                (chal_id, ctx.account_id, ctx.device_id, ctx.credential_id, digest, ctx.session_id, chal_bytes, self.expected_origin, self.rp_id, now, now + CHALLENGE_TTL_S),
             )
         opts = webauthn.generate_authentication_options(rp_id=self.rp_id, challenge=chal_bytes, user_verification=UVReq.REQUIRED, allow_credentials=[CredDesc(id=b64u_to_bytes(cred["external_credential_id"]))])
         return {"challenge_id": chal_id, "options": json.loads(webauthn.options_to_json(opts))}
 
     def reauth_verify(
         self, ctx: VerifiedContext, *, challenge_id: str, credential_payload: dict[str, Any],
-        purpose: str = "reauth", target_digest: str | None = None,
+        purpose: str | None = None, target_digest: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(credential_payload, dict):
             raise AuthError("invalid_payload", status_code=400)
@@ -533,10 +554,14 @@ class AuthService:
         ver_id = f"ver_{secrets.token_hex(8)}"
         with self.store.transaction() as conn:
             chal = conn.execute("SELECT * FROM challenges WHERE challenge_id = ?", (challenge_id,)).fetchone()
-            if not chal or chal["state"] != "issued" or chal["purpose"] != "reauth" or chal["account_id"] != ctx.account_id or chal["credential_id"] != ctx.credential_id:
+            if not chal or chal["state"] != "issued" or chal["purpose"] != "reauth" or chal["reauth_session_id"] != ctx.session_id or chal["account_id"] != ctx.account_id or chal["credential_id"] != ctx.credential_id:
                 if chal and chal["state"] == "issued":
                     conn.execute("UPDATE challenges SET state = 'invalidated', attempt_count = 1 WHERE challenge_id = ?", (challenge_id,))
                 err = AuthError("reauth_failed", status_code=401)
+            elif (purpose is not None and purpose != ("second_approval" if chal["approval_digest"] else "reauth")
+                  or target_digest is not None and target_digest != chal["approval_digest"]):
+                conn.execute("UPDATE challenges SET state='invalidated', attempt_count=1 WHERE challenge_id=?", (challenge_id,))
+                err = AuthError("approval_binding_mismatch", status_code=403)
             elif now > chal["expires_at"]:
                 conn.execute("UPDATE challenges SET state = 'expired' WHERE challenge_id = ?", (challenge_id,))
                 err = AuthError("challenge_expired", status_code=401)
@@ -564,16 +589,20 @@ class AuthService:
                 conn.execute("UPDATE credentials SET sign_count = ?, last_used_at = ? WHERE credential_id = ?", (verified.new_sign_count, now, cred["credential_id"]))
                 conn.execute(
                     "INSERT INTO identity_verifications (verification_id, account_id, channel, device_id, credential_id, session_id, method, challenge_id, verified_at, assurance_level, purpose, target_digest) VALUES (?, ?, 'web', ?, ?, ?, 'webauthn_uv', ?, ?, ?, ?, ?)",
-                    (ver_id, ctx.account_id, ctx.device_id, ctx.credential_id, ctx.session_id, challenge_id, now, ctx.effective_mode, purpose, target_digest),
+                    (ver_id, ctx.account_id, ctx.device_id, ctx.credential_id, ctx.session_id, challenge_id, now, ctx.effective_mode, "second_approval" if chal["approval_digest"] else "reauth", chal["approval_digest"]),
                 )
-                cur = conn.execute("UPDATE sessions SET identity_verification_id = ? WHERE session_id = ? AND state = 'active'", (ver_id, ctx.session_id))
-                if cur.rowcount != 1:
-                    err = AuthError("session_invalid_or_revoked", status_code=401)
+                if chal["approval_digest"] is None:
+                    cur = conn.execute("UPDATE sessions SET identity_verification_id = ? WHERE session_id = ? AND state = 'active'", (ver_id, ctx.session_id))
+                    if cur.rowcount != 1:
+                        err = AuthError("session_invalid_or_revoked", status_code=401)
         if err is not None:
             self.store.audit("reauth_denied", "denied", reason_code=err.code, account_id=ctx.account_id, device_id=ctx.device_id, session_id=ctx.session_id, network_zone=ctx.network_zone)
             raise err
         self.store.audit("reauth_succeeded", "ok", account_id=ctx.account_id, device_id=ctx.device_id, credential_id=ctx.credential_id, session_id=ctx.session_id, network_zone=ctx.network_zone, policy_version=ctx.policy_version)
         return {"verification_id": ver_id, "verified_at": now}
+
+    def verify_browser_session(self, token: str | None, **kwargs) -> VerifiedContext:
+        return self.verify_session(token, expected_audience="locugard", _browser=True, **kwargs)
 
     def verify_session(
         self,
@@ -585,18 +614,33 @@ class AuthService:
         touch_activity: bool = True,
         expected_audience: str | None = None,
         _conn=None,
+        _browser: bool = False,
     ) -> VerifiedContext:
         if not session_token:
             raise AuthError("unauthorized", status_code=401)
-        now = time.time()
-        policy = self.store.get_server_policy()
-        zone = resolve_network_zone(peer_ip, policy["allowed_networks"], self.trusted_proxies, forwarded_for)
-        if zone == "outside_lan" and policy["outside_lan_behavior"] == "deny":
-            raise AuthError("outside_allowed_network", status_code=403)
-        tok_hash = hash_secret(session_token, self.store.pepper)
+        return self._verify_session_hash(hash_secret(session_token, self.store.pepper), peer_ip=peer_ip,
+                                         forwarded_for=forwarded_for, action_min_mode=action_min_mode,
+                                         touch_activity=touch_activity, expected_audience=expected_audience,
+                                         browser=_browser, existing_conn=_conn)
+
+    def recheck_context(self, conn, ctx: VerifiedContext) -> VerifiedContext:
+        row = conn.execute("SELECT session_token_hash FROM sessions WHERE session_id=?", (ctx.session_id,)).fetchone()
+        if not row or not hmac.compare_digest(hashlib.sha256(row[0].encode()).hexdigest(), ctx._token_generation):
+            raise AuthError("session_invalid_or_revoked")
+        return self._verify_session_hash(row[0], peer_ip=ctx._peer_ip, forwarded_for=ctx._forwarded_for,
+                                         action_min_mode=2, touch_activity=False, expected_audience=ctx.audience,
+                                         browser=False, existing_conn=conn)
+
+    def _verify_session_hash(self, tok_hash, *, peer_ip, forwarded_for, action_min_mode, touch_activity,
+                             expected_audience, browser, existing_conn) -> VerifiedContext:
         err: AuthError | None = None
         ctx_out: VerifiedContext | None = None
-        with (self.store.transaction() if _conn is None else nullcontext(_conn)) as conn:
+        with (self.store.transaction() if existing_conn is None else nullcontext(existing_conn)) as conn:
+            now = time.time()
+            policy = self.store.get_server_policy(conn)
+            zone = resolve_network_zone(peer_ip, policy["allowed_networks"], self.trusted_proxies, forwarded_for)
+            if zone == "outside_lan" and policy["outside_lan_behavior"] == "deny":
+                raise AuthError("outside_allowed_network", status_code=403)
             sess = conn.execute("SELECT * FROM sessions WHERE session_token_hash = ?", (tok_hash,)).fetchone()
             if not sess or sess["state"] != "active":
                 err = AuthError("session_invalid_or_revoked", status_code=401)
@@ -624,6 +668,8 @@ class AuthService:
                         err = AuthError("step_up_relogin_required", status_code=401)
                     elif mode_cfg["hardware_key_required"] and not dev["hardware_binding"]:
                         err = AuthError("hardware_key_required", status_code=403)
+                    elif browser and sess["auth_method"] not in ("webauthn_uv", "webauthn_no_uv"):
+                        err = AuthError("browser_session_required", status_code=403)
                     elif expected_audience is not None and sess["audience"] != expected_audience:
                         err = AuthError("audience_mismatch", status_code=403)
                     else:
@@ -642,6 +688,7 @@ class AuthService:
                             policy_version=policy["policy_version"], granted_scopes=scopes,
                             audience=sess["audience"], absolute_expires_at=eff_abs,
                             idle_expires_at=new_idle, access_token_expires_at=sess["access_token_expires_at"],
+                            _token_generation=hashlib.sha256(tok_hash.encode()).hexdigest(), _peer_ip=peer_ip, _forwarded_for=forwarded_for,
                         )
         if err is not None:
             raise err
@@ -862,6 +909,7 @@ class AuthService:
                             self.verify_independent_second_approval_conn(
                                 conn, ctx, second_verification_id,
                                 consume_op_id=request_id, candidate_device_id=req["device_id"],
+                                intent=approval_intent(ctx, "registration", request_id=request_id, device_id=req["device_id"], target=target["account_id"], role=req["requested_role"]),
                                 require_owner=True, effective_mode=eff,
                             )
                         self.consume_primary_verification_mode4_conn(conn, ctx, request_id, effective_mode=eff)
@@ -901,7 +949,7 @@ class AuthService:
         tok_hash = hash_secret(session_token, self.store.pepper)
         csrf_hash = hash_secret(csrf_token, self.store.pepper)
         with self.store.transaction() as conn:
-            sess = conn.execute("SELECT * FROM sessions WHERE session_token_hash = ? AND state = 'active'", (tok_hash,)).fetchone()
+            sess = conn.execute("SELECT * FROM sessions WHERE session_token_hash = ? AND state = 'active' AND audience='locugard' AND auth_method IN ('webauthn_uv','webauthn_no_uv')", (tok_hash,)).fetchone()
             if not sess:
                 raise AuthError("session_invalid_or_revoked", status_code=401)
             if not hmac.compare_digest(sess["csrf_token_hash"], csrf_hash):

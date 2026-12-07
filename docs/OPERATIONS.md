@@ -130,3 +130,9 @@ copy(JSON.stringify(key.toJSON()));
 ```
 
 Save the copied public registration response as `cred.json`. Check the account and key before running `console-recover-passkey-complete --account-id <owner-id> --device-name <label> --challenge-id <challenge-id> --credential-json cred.json` on the local console. Completion replaces the owner's prior keys, sessions and recovery codes. Modes 3?4 still require trusted hardware evidence for the replacement key.
+
+## Upgrade from 0.4.0 to 0.4.1
+
+Stop all workers, back up SQLite with its matching pepper, then start the new version. Schema 7 preserves accounts, devices, sessions and recovery codes. Pending action approvals and outstanding reauthentication challenges must be requested again. Historical action rows previously marked executed become `unknown` with reason `legacy_outcome_unverified`; consult dispatcher logs to reconcile them.
+
+New action rows move from `pending` to `executing` when authorization commits. Only a successful dispatcher response sets `executed_at`. A reported failure sets `failed`. A dispatcher exception sets `unknown`. If a worker stops during dispatch, a surviving `executing` row also requires reconciliation against the downstream system. Automatic retries of these requests are disabled.

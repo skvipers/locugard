@@ -103,8 +103,8 @@ All mutating (`POST`) endpoints require an exact `Origin` header matching `expec
 | `GET /` *(when `include_ui=True`)* | No | No | Built-in Web UI (sign-in, session card, devices/enrollment/approvals, dangerous actions, offline recovery codes). |
 | `POST /auth/login/options` | No | No | Returns `{challenge_id, options}` for `navigator.credentials.get()`. |
 | `POST /auth/login/verify` | No | No | `{challenge_id, credential}` → sets `__Host-locugard_sid` cookie and returns `{account_id, role, device_id, csrf_token}`. |
-| `POST /auth/reauth/options` | Session | Yes | Step-up challenge `{challenge_id, options}` for fresh verification. |
-| `POST /auth/reauth/verify` | Session | Yes | `{challenge_id, credential, purpose?, target_digest?}` → `{verification_id, verified_at}`. |
+| `POST /auth/reauth/options` | Session | Yes | Send an empty object for ordinary reauthentication or `{"approval": ...}` for a specific second approval. Returns `{challenge_id, options}`. |
+| `POST /auth/reauth/verify` | Session | Yes | `{challenge_id, credential}` → `{verification_id, verified_at}`. |
 | `POST /auth/logout` | Session | Yes | Revokes current session and clears `__Host-locugard_sid`. |
 | `GET /api/devices` | Session | No | Returns `{devices: [...]}` (all devices for `owner`, own devices for non-`owner`). |
 | `POST /api/devices/enrollment-codes` | Owner + fresh | Yes | `{target_account_id?}` → one-time `{enrollment_id, secret, target_account_id, allowed_role, expires_at}`. |
@@ -113,7 +113,7 @@ All mutating (`POST`) endpoints require an exact `Origin` header matching `expec
 | `POST /auth/register/submit` | No (challenge) | No | `{enrollment_id, secret, challenge_id, device_name, requested_role, credential}` → submits pending device for owner approval. |
 | `POST /api/devices/registrations/{request_id}/approve` | Owner + fresh | Yes | `{second_verification_id?}` → activates pending device & credential. |
 | `POST /api/devices/{device_id}/revoke` | Owner / self | Yes | Immediately revokes device, credentials, sessions, refresh chains, and emits a real-time revocation event. |
-| `POST /api/recovery-codes` | Owner + fresh | Yes | `{second_verification_id?, target_digest?}` → generates 10 one-time offline recovery codes. |
+| `POST /api/recovery-codes` | Owner + fresh | Yes | `{second_verification_id?}` → generates 10 one-time offline recovery codes. |
 | `GET /api/protected/profile` | Session | No | Returns `{account_id, display_name, role, device_id, effective_mode, network_zone}`. |
 | `POST /api/protected/dangerous-action/request` | Session + fresh | Yes | `{target, note?, second_verification_id?}` → `{approval_id, action_digest, description, expires_at, state}`. |
 | `POST /api/protected/dangerous-action/confirm` | Session + fresh | Yes | `{approval_id, action_digest}` → re-verifies auth state live and executes via `Permissions.confirm()`. |
@@ -317,3 +317,9 @@ SERVER_ACTION_CATALOG["deploy.restart_service"] = {
 ```
 
 2. **Use your own `Permissions` dispatcher** by passing any object implementing `submit(action) -> Outcome`, `confirm(pid, always=False) -> Outcome`, and `reject(pid) -> Outcome` (matching `locugard.permissions_adapter.LocalPermissions`) into `AuthPermissionsBridge(store, auth, your_permissions)`.
+
+## Second approval in 0.4.1
+
+When a protected operation needs independent approval, the server returns HTTP 403 with an `approval` object describing the operation and its parameters. Show this object on the approving device for explicit review. Carry it unchanged to that device's authenticated `POST /auth/reauth/options` as `{"approval": object}`, complete WebAuthn verification, and return the resulting `verification_id` as `second_verification_id` on the original request. For dangerous actions also return `approval.parameters.request_id` as `approval_id`. Changing the request requires fresh approval. Ordinary login and generic reauthentication supply no second approval.
+
+For a console approval, review and save the approval object alone, then run `console-verify --account-id <approver> --approval-json approval.json` with the usual CLI settings. Python integrations can read the same object from `AuthError.approval`. The confirm endpoint also enforces the original requester, session and action digest.

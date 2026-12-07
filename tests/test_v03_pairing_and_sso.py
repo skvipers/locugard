@@ -319,6 +319,10 @@ class TestPairingAndBrowserSSO(unittest.TestCase):
                 self.assertEqual(tok["account_id"], owner_acc_id)
                 self.assertEqual(tok["device_id"], owner_dev_id)
 
+                from locugard.auth_service import AuthError
+                with self.assertRaises(AuthError):
+                    auth.verify_browser_session(tok["access_token"], peer_ip="127.0.0.1")
+
                 # Replay of code2 rejected
                 st, _, _ = _https_json(
                     f"{origin}/api/service/sso/token",

@@ -16,11 +16,34 @@ import secrets
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+
+APPROVAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS action_approvals (
+    approval_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id),
+    channel TEXT NOT NULL CHECK (channel IN ('web', 'app', 'telegram', 'local_console')),
+    session_id TEXT REFERENCES sessions(session_id),
+    device_id TEXT REFERENCES devices(device_id),
+    action_type TEXT NOT NULL,
+    action_digest TEXT NOT NULL,
+    exact_description TEXT NOT NULL,
+    resource_scope TEXT NOT NULL,
+    policy_version INTEGER NOT NULL,
+    identity_verification_id TEXT NOT NULL REFERENCES identity_verifications(verification_id),
+    second_verification_id TEXT REFERENCES identity_verifications(verification_id),
+    permissions_pid TEXT,
+    approved_at REAL,
+    expires_at REAL NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'executing', 'executed', 'failed', 'unknown', 'rejected', 'expired', 'revoked')),
+    executed_at REAL,
+    resolution_reason TEXT
+);
+"""
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS managed_keys (
@@ -269,26 +292,7 @@ CREATE TABLE IF NOT EXISTS recovery_requests (
     resolution_reason TEXT
 );
 
-CREATE TABLE IF NOT EXISTS action_approvals (
-    approval_id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES accounts(account_id),
-    channel TEXT NOT NULL CHECK (channel IN ('web', 'app', 'telegram', 'local_console')),
-    session_id TEXT REFERENCES sessions(session_id),
-    device_id TEXT REFERENCES devices(device_id),
-    action_type TEXT NOT NULL,
-    action_digest TEXT NOT NULL,
-    exact_description TEXT NOT NULL,
-    resource_scope TEXT NOT NULL,
-    policy_version INTEGER NOT NULL,
-    identity_verification_id TEXT NOT NULL REFERENCES identity_verifications(verification_id),
-    second_verification_id TEXT REFERENCES identity_verifications(verification_id),
-    permissions_pid TEXT,
-    approved_at REAL,
-    expires_at REAL NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'executed', 'rejected', 'expired', 'revoked')),
-    executed_at REAL,
-    resolution_reason TEXT
-);
+""" + APPROVAL_SCHEMA + """
 
 CREATE TABLE IF NOT EXISTS revocation_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -300,6 +304,8 @@ CREATE TABLE IF NOT EXISTS revocation_events (
     reason TEXT NOT NULL,
     occurred_at REAL NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS revocations_audience_seq ON revocation_events(audience, seq);
 
 CREATE TABLE IF NOT EXISTS app_pairing_sessions (
     pair_id TEXT PRIMARY KEY,
@@ -455,7 +461,7 @@ class AuthStore:
             if "uv_device_id" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN uv_device_id TEXT REFERENCES devices(device_id)")
                 conn.execute("CREATE INDEX sessions_uv_device ON sessions(uv_device_id)")
-            if ver < SCHEMA_VERSION:
+            if ver < 6:
                 # Prior versions accepted client-reported assurance. Keep accounts,
                 # registered keys and revocations, but require a new ceremony.
                 now = time.time()
@@ -477,6 +483,17 @@ class AuthStore:
                 conn.execute("UPDATE recovery_requests SET state='cancelled' WHERE state='pending'")
                 conn.execute("UPDATE action_approvals SET state='revoked' WHERE state IN ('pending','approved')")
                 conn.execute("UPDATE identity_verifications SET consumed_by_approval_id='assurance_upgrade' WHERE consumed_by_approval_id IS NULL")
+            if ver < 7:
+                conn.execute("ALTER TABLE challenges ADD COLUMN approval_digest TEXT")
+                conn.execute("ALTER TABLE challenges ADD COLUMN reauth_session_id TEXT")
+                conn.execute("UPDATE challenges SET state='invalidated' WHERE purpose='reauth' AND state='issued'")
+                conn.execute("ALTER TABLE action_approvals RENAME TO previous_approvals")
+                conn.execute(APPROVAL_SCHEMA)
+                conn.execute("INSERT INTO action_approvals SELECT * FROM previous_approvals")
+                conn.execute("DROP TABLE previous_approvals")
+                conn.execute("UPDATE action_approvals SET state='unknown', executed_at=NULL, resolution_reason='legacy_outcome_unverified' WHERE state='executed'")
+                conn.execute("UPDATE action_approvals SET state='revoked', resolution_reason='approval_upgrade' WHERE state IN ('approved','pending')")
+                conn.execute("UPDATE identity_verifications SET target_digest=NULL WHERE target_digest IS NOT NULL")
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             now = time.time()
             conn.execute("INSERT OR IGNORE INTO server_policy (id, updated_at) VALUES (1, ?)", (now,))
@@ -590,8 +607,8 @@ class AuthStore:
         with self.readonly() as c:
             return int(c.execute(sql).fetchone()[0])
 
-    def get_server_policy(self) -> dict[str, Any]:
-        with self.readonly() as conn:
+    def get_server_policy(self, existing_conn=None) -> dict[str, Any]:
+        with (self.readonly() if existing_conn is None else nullcontext(existing_conn)) as conn:
             row = conn.execute("SELECT * FROM server_policy WHERE id = 1").fetchone()
             out = dict(row)
             out["allowed_networks"] = json.loads(out.pop("allowed_networks_json"))
@@ -756,18 +773,19 @@ class AuthStore:
         limit: int = 100,
         allowed_audiences: set[str] | None = None,
     ) -> list[dict[str, Any]]:
+        params = [int(since_seq)]
+        audience_filter = ""
+        if allowed_audiences is not None:
+            audiences = sorted(allowed_audiences)
+            placeholders = ",".join("?" for _ in audiences)
+            audience_filter = " AND audience IS NULL" if not audiences else (
+                f" AND (audience IS NULL OR audience IN ({placeholders}))"
+            )
+            params.extend(audiences)
         with self.readonly() as conn:
-            rows = conn.execute(
-                "SELECT * FROM revocation_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
-                (int(since_seq), int(limit)),
-            ).fetchall()
-        events = [dict(r) for r in rows]
-        if allowed_audiences is None:
-            return events
-        return [
-            e for e in events
-            if e["audience"] is None or e["audience"] in allowed_audiences
-        ]
+            rows = conn.execute("SELECT * FROM revocation_events WHERE seq > ?" + audience_filter
+                                + " ORDER BY seq LIMIT ?", [*params, int(limit)]).fetchall()
+        return [dict(row) for row in rows]
 
     def wait_for_revocation_events(
         self,
@@ -779,19 +797,9 @@ class AuthStore:
         """Ожидает новые события отзыва после since_seq (мгновенное пробуждение по Condition)."""
         deadline = time.monotonic() + timeout_s
         while True:
-            with self.readonly() as conn:
-                rows = conn.execute(
-                    "SELECT * FROM revocation_events WHERE seq > ? ORDER BY seq ASC LIMIT 100",
-                    (int(since_seq),),
-                ).fetchall()
-            if rows:
-                last_seq = int(rows[-1]["seq"])
-                events = [dict(r) for r in rows]
-                if allowed_audiences is not None:
-                    events = [e for e in events if e["audience"] is None or e["audience"] in allowed_audiences]
-                if events:
-                    return events, last_seq
-                since_seq = last_seq
+            events = self.list_revocation_events(since_seq=since_seq, allowed_audiences=allowed_audiences)
+            if events:
+                return events, events[-1]["seq"]
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return [], since_seq
