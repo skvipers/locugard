@@ -6,6 +6,19 @@ on:
   pull_request:
 
 jobs:
+  test-hybrid-tls:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - name: Check hybrid and classical TLS negotiation
+        run: |
+          python -m pip install ".[web]"
+          python -c "import ssl; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).set_groups('X25519MLKEM768/DEFAULT')"
+          python -m unittest tests.test_tls tests.test_auth_scenarios.TestAllEightScenarios.test_https_web_server_csrf_and_revocation_while_waiting -v
+
   test-stdlib:
     runs-on: ubuntu-latest
     strategy:

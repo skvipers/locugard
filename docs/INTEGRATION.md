@@ -19,6 +19,12 @@ Follow every rule below when assisting a user with deployment:
 
 ## 2. 5-Minute End-to-End Quickstart
 
+The server accepts JSON bodies up to 256 KiB and returns HTTP 413 above that limit.
+When the dashboard loads, owners see the number of active recovery codes and the most
+recent event per category over seven days. The notices cover device revocation, refresh
+token reuse, pending or completed recovery, and recovery code issuance. For immediate
+external delivery, configure the host application's `AuthStore.on_notify` callback.
+
 ### Step 1: Install with `[web]` extra
 
 ```bash
@@ -47,6 +53,10 @@ python examples/quickstart/setup.py --rp-id locugard.home.arpa
   - Linux (Debian/Ubuntu): copy `.crt` to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`.
 
 ### Step 4: Start the HTTPS Server
+
+For hybrid TLS 1.3, use Python 3.15+ with OpenSSL 3.5+ and set
+`LOCUGARD_REQUIRE_HYBRID_SUPPORT=1` to require server support at startup.
+[Check negotiated groups and client compatibility](OPERATIONS.md#hybrid-tls-key-exchange).
 
 ```bash
 python examples/quickstart/server.py
@@ -140,6 +150,21 @@ Native clients use OS-keystore ECDSA P-256 keys (Windows CNG / Android Keystore)
 5. Owner verifies `key_fingerprint` and approves `request_id` on a trusted device (`POST /api/devices/registrations/{request_id}/approve` or Web UI).
 
 ### Login, Session Refresh & Logout
+
+For Android Credential Manager in Apogeus, configure the quickstart server with
+`LOCUGARD_APOGEUS_ANDROID_CERT_SHA256` (or pass `apogeus_android_cert_sha256` to
+`AuthChannels`). Use the SHA-256 fingerprint from the verified release APK signing
+certificate, in hexadecimal with optional colon separators. Confirm it matches the
+Apogeus entry in the RP's Digital Asset Links. The server derives the unpadded
+`android:apk-key-hash:` origin and accepts it only for native login with audience
+`apogeus`. Omitting the setting keeps the existing HTTPS origin policy.
+
+On a native UV denial, read `app_login_denied.meta.uv_failure` in the server audit.
+`active_account_passkey_not_found` means the submitted credential ID did not match
+an active passkey on an active device of this account. `passkey_origin_mismatch`
+means a matching key was found and WebAuthn rejected the origin. Other verifier
+failures use `passkey_assertion_invalid`. The client receives the usual
+`403 user_verification_required`.
 
 1. **`POST /auth/app/login/options`**
    - Request: `{"device_id": "dev_..."}`

@@ -51,7 +51,8 @@ def _https_json(
             parsed = json.loads(raw) if raw and resp.headers.get("content-type", "").startswith("application/json") else {"raw": raw}
             return resp.status, parsed, dict(resp.headers.items())
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8")
+        with e:
+            raw = e.read().decode("utf-8")
         try:
             parsed = json.loads(raw)
         except Exception:

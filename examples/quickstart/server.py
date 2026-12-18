@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +23,7 @@ from locugard.auth_permissions import AuthPermissionsBridge
 from locugard.auth_service import AuthService
 from locugard.auth_store import AuthStore
 from locugard.permissions_adapter import LocalPermissions
+from locugard.tls import server_ssl_context
 from locugard.web_server import create_web_app
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -61,7 +63,7 @@ def _load_service_tokens() -> dict[str, dict]:
 def build_app():
     store = AuthStore(DATA_DIR, pepper_path=SECRETS_DIR / "auth_pepper.key", allow_create_pepper=False)
     auth = AuthService(store, rp_id=RP_ID, expected_origin=ORIGIN)
-    channels = AuthChannels(store, auth)
+    channels = AuthChannels(store, auth, apogeus_android_cert_sha256=os.environ.get("LOCUGARD_APOGEUS_ANDROID_CERT_SHA256"))
     perms = LocalPermissions(DATA_DIR)
     bridge = AuthPermissionsBridge(store, auth, perms)
     return create_web_app(
@@ -74,10 +76,14 @@ def build_app():
 
 
 if __name__ == "__main__":
+    require_hybrid = os.environ.get("LOCUGARD_REQUIRE_HYBRID_SUPPORT", "0").strip()
+    if require_hybrid not in {"0", "1"}:
+        raise ValueError("LOCUGARD_REQUIRE_HYBRID_SUPPORT must be 0 or 1")
     uvicorn.run(
         build_app(),
         host=HOST,
         port=PORT,
+        ssl_context_factory=partial(server_ssl_context, require_hybrid_support=require_hybrid == "1"),
         ssl_certfile=str(SECRETS_DIR / "web_tls.crt"),
         ssl_keyfile=str(SECRETS_DIR / "web_tls.key"),
     )

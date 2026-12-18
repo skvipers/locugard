@@ -1,6 +1,7 @@
 """Регрессионные тесты по итогам финального L4-аудита (CRIT-01 .. CRIT-10, MED-01 .. MED-09)."""
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -96,9 +97,28 @@ class TestAuditRegressionsFull(unittest.TestCase):
         token = result["session_token"]
         return token, self.auth.verify_browser_session(token, peer_ip="127.0.0.1")
 
+    def test_challenge_limits_are_scoped_by_operation_and_source(self):
+        source = "192.168.10.30"
+        device = self.store.list_devices(self.owner_id)[0]["device_id"]
+        for issue in (
+            lambda ip: self.auth.login_begin(source_key=ip),
+            lambda ip: self.ch.app_login_begin(device_id=device, source_key=ip),
+            lambda ip: self.ch.recovery_begin(account_id=self.owner_id, source_ip=ip),
+        ):
+            for _ in range(10):
+                issue(source)
+            with self.assertRaisesRegex(AuthError, "rate_limited") as denied:
+                issue(source)
+            self.assertEqual(denied.exception.status_code, 429)
+            self.assertIn("challenge_id", issue("192.168.10.31"))
+
     def test_recovery_code_rotation_rechecks_context_before_revoking_old_set(self):
         _, ctx = self.owner_session()
         issued = self.ch.generate_recovery_codes(ctx)
+        status = self.store.owner_security_status(ctx.account_id)
+        self.assertEqual(status["recovery_codes"], 10)
+        self.assertEqual(status["events"][0]["kind"], "recovery_generated")
+        self.assertEqual(set(status["events"][0]), {"kind", "latest"})
         with self.store.transaction() as conn:
             conn.execute("UPDATE accounts SET role='member' WHERE account_id=?", (ctx.account_id,))
         with self.assertRaisesRegex(AuthError, "owner_required"):
@@ -185,6 +205,60 @@ class TestAuditRegressionsFull(unittest.TestCase):
                 hardware_binding=True,
             )
             self.assertFalse(store.list_devices(result["account_id"])[0]["hardware_binding"])
+
+    def test_apogeus_android_passkey_origin_and_private_diagnostics(self):
+        # 32 zero bytes encode as 43 unpadded 'A' characters.
+        android = "android:apk-key-hash:" + "A" * 43
+        other = "android:apk-key-hash:" + "AQ" + "A" * 41
+        configured = AuthChannels(self.store, self.auth, apogeus_android_cert_sha256=":".join(["00"] * 32))
+        with self.assertRaises(ValueError):
+            AuthChannels(self.store, self.auth, apogeus_android_cert_sha256=android)
+        app_key, pub = _gen_ec_key()
+        device = self.ch.register_app_device_direct(account_id=self.owner_id, device_name="Android", public_key_pem=pub)
+        device_id = device["device_id"]
+
+        def login(channels, origin, audience="apogeus", **overrides):
+            opt = channels.app_login_begin(device_id=device_id)
+            msg = f"locugard:app_login:{self.rp_id}:{device_id}:".encode() + bytes.fromhex(opt["challenge_hex"])
+            params = dict(chal_b64=opt["passkey_options"]["challenge"], origin=origin, rp_id=self.rp_id,
+                          priv=self.owner_k, cred_id=self.owner_cid, count=2)
+            params.update(overrides)
+            return channels.app_login_verify(challenge_id=opt["challenge_id"], device_id=device_id,
+                                             signature=_sign_ec(app_key, msg), passkey_assertion=_make_assert(**params),
+                                             audience=audience, peer_ip="127.0.0.1")
+
+        for channels, origin, audience, overrides, category in [
+            (self.ch, android, "apogeus", {}, "passkey_origin_mismatch"),
+            (configured, other, "apogeus", {}, "passkey_origin_mismatch"),
+            (configured, android, "docalaizer", {}, "passkey_origin_mismatch"),
+            (configured, android, "apogeus", {"cred_id": os.urandom(32)}, "active_account_passkey_not_found"),
+            (configured, android, "apogeus", {"uv": False}, "passkey_assertion_invalid"),
+            (configured, android, "apogeus", {"rp_id": "other.example"}, "passkey_assertion_invalid"),
+            (configured, android, "apogeus", {"priv": app_key}, "passkey_assertion_invalid"),
+            (configured, android, "apogeus", {"chal_b64": "AAAA"}, "passkey_assertion_invalid"),
+        ]:
+            with self.subTest(origin=origin, audience=audience, category=category):
+                with self.assertRaises(AuthError) as denied:
+                    login(channels, origin, audience, **overrides)
+                self.assertEqual((denied.exception.status_code, denied.exception.code), (403, "user_verification_required"))
+                event = json.loads(self.store.audit_path.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(event["event_type"], "app_login_denied")
+                self.assertEqual(event["meta"], {"uv_failure": category})
+
+        session = login(configured, android)
+        with self.store.readonly() as conn:
+            method, aud = conn.execute("SELECT auth_method, audience FROM sessions WHERE session_id=?",
+                                       (session["session_id"],)).fetchone()
+        self.assertEqual((method, aud), ("app_passkey_uv", "apogeus"))
+        for origin in (android, self.origin):
+            opt = self.auth.login_begin()
+            assertion = _make_assert(opt["options"]["challenge"], origin, self.rp_id, self.owner_k, self.owner_cid, 3)
+            if origin == android:
+                with self.assertRaises(AuthError):
+                    self.auth.login_verify(challenge_id=opt["challenge_id"], credential_payload=assertion, peer_ip="127.0.0.1")
+            else:
+                self.assertIn("session_token", self.auth.login_verify(challenge_id=opt["challenge_id"],
+                              credential_payload=assertion, peer_ip="127.0.0.1"))
 
     def test_native_passkey_proof_and_revocation_without_events(self):
         app_key, app_pub = _gen_ec_key()

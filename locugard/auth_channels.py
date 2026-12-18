@@ -71,12 +71,25 @@ def _verify_ecdsa_p256(public_key_pem: bytes, message: bytes, signature: bytes) 
     pub.verify(signature, message, ec.ECDSA(hashes.SHA256()))
 
 
+class _AppUVDenied(AuthError):
+    def __init__(self, category: str):
+        super().__init__("user_verification_required", status_code=403)
+        self.category = category
+
+
 class AuthChannels:
     """Единый фасад расширенных протоколов поверх AuthStore и AuthService."""
 
-    def __init__(self, store: AuthStore, auth: AuthService):
+    def __init__(self, store: AuthStore, auth: AuthService, *, apogeus_android_cert_sha256: str | None = None):
         self.store = store
         self.auth = auth
+        self._apogeus_android_origin = None
+        if apogeus_android_cert_sha256 is not None:
+            fingerprint = apogeus_android_cert_sha256.strip()
+            if not re.fullmatch(r"(?:[a-fA-F0-9]{64}|(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2})", fingerprint):
+                raise ValueError("Expected the SHA-256 fingerprint of the Apogeus APK signing certificate")
+            digest = bytes.fromhex(fingerprint.replace(":", ""))
+            self._apogeus_android_origin = "android:apk-key-hash:" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
     # =========================================================================
     # P2 & P7: Приложение (ключ хранилища ОС + ротация refresh + TTL access 10m)
@@ -255,12 +268,15 @@ class AuthChannels:
         return conn.execute("SELECT 1 FROM managed_keys WHERE public_key=? AND per_use_uv=1",
                             (public_key,)).fetchone() is not None
 
-    def _verify_app_uv(self, conn, chal, cred, assertion, mode):
+    def _verify_app_uv(self, conn, chal, cred, assertion, mode, audience):
         if self._managed_uv(conn, cred["public_key"]):
             return "managed_key_uv", None
-        if mode >= 3 or not isinstance(assertion, dict):
-            raise AuthError("user_verification_required", status_code=403)
+        if mode >= 3:
+            raise _AppUVDenied("managed_uv_required")
+        if not isinstance(assertion, dict):
+            raise _AppUVDenied("passkey_assertion_missing")
         from webauthn import verify_authentication_response
+        from webauthn.helpers.exceptions import InvalidAuthenticationResponse
 
         key = conn.execute(
             "SELECT c.* FROM credentials c JOIN devices d ON d.device_id=c.device_id "
@@ -269,16 +285,23 @@ class AuthChannels:
             (assertion.get("rawId") if isinstance(assertion.get("rawId"), str) else "", cred["account_id"]),
         ).fetchone()
         if not key:
-            raise AuthError("user_verification_required", status_code=403)
+            raise _AppUVDenied("active_account_passkey_not_found")
+        origins = [chal["origin"]]
+        if audience == "apogeus" and self._apogeus_android_origin:
+            origins.append(self._apogeus_android_origin)
         try:
             verified = verify_authentication_response(
                 credential=assertion, expected_challenge=chal["challenge_bytes"],
-                expected_origin=chal["origin"], expected_rp_id=chal["rp_id"],
+                expected_origin=origins, expected_rp_id=chal["rp_id"],
                 credential_public_key=key["public_key"], credential_current_sign_count=key["sign_count"],
                 require_user_verification=True,
             )
         except Exception as exc:
-            raise AuthError("user_verification_required", status_code=403) from exc
+            # py_webauthn 3.x uses the same exception type for several checks.
+            # Its message contains client input. Only persist a static category.
+            if isinstance(exc, InvalidAuthenticationResponse) and str(exc).startswith("Unexpected client data origin "):
+                raise _AppUVDenied("passkey_origin_mismatch") from None
+            raise _AppUVDenied("passkey_assertion_invalid") from None
         conn.execute("UPDATE credentials SET sign_count=?, last_used_at=? WHERE credential_id=?",
                      (verified.new_sign_count, time.time(), key["credential_id"]))
         return "app_passkey_uv", key["device_id"]
@@ -341,7 +364,7 @@ class AuthChannels:
                                 err = AuthError("hardware_key_required", status_code=403)
                             else:
                                 try:
-                                    method, uv_device = self._verify_app_uv(conn, chal, cred, passkey_assertion, eff)
+                                    method, uv_device = self._verify_app_uv(conn, chal, cred, passkey_assertion, eff, aud)
                                 except AuthError as exc:
                                     conn.execute("UPDATE challenges SET state='invalidated', attempt_count=1 WHERE challenge_id=?", (challenge_id,))
                                     err = exc
@@ -383,7 +406,9 @@ class AuthChannels:
                     "generation": 1,
                 }
         if err is not None:
-            self.store.audit("app_login_denied", "denied", reason_code=err.code, account_id=acc_id_log, device_id=device_id, network_zone=zone)
+            self.store.audit("app_login_denied", "denied", reason_code=err.code, account_id=acc_id_log,
+                             device_id=device_id, network_zone=zone,
+                             extra={"uv_failure": err.category} if isinstance(err, _AppUVDenied) else None)
             raise err
         self.store.audit("app_login_succeeded", "ok", account_id=acc_id_log, device_id=device_id, session_id=out["session_id"], network_zone=zone)
         return out

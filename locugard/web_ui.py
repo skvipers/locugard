@@ -219,6 +219,7 @@ WEB_UI_HTML = """<!doctype html>
         <button class="tab" data-tab="recovery" onclick="switchTab('recovery')" data-i18n="tab_recovery"></button>
       </nav>
 
+      <div id="securityNotice" class="card hidden" role="status"></div>
       <section id="tab-session" class="card">
         <h2 data-i18n="session_title"></h2>
         <p class="sub" data-i18n="session_sub"></p>
@@ -332,6 +333,12 @@ WEB_UI_HTML = """<!doctype html>
         tab_devices: "Устройства",
         tab_actions: "Опасные действия",
         tab_recovery: "Recovery-коды",
+        no_recovery: "Нет действующих кодов восстановления. Откройте вкладку «Recovery-коды» и сохраните новый набор офлайн.",
+        refresh_reuse_detected: "Обнаружен повторный запрос со старым токеном. Сессия отозвана.",
+        device_revoked: "Доступ устройства отозван.",
+        recovery_completed: "Восстановление аккаунта завершено.",
+        recovery_initiated: "Запрошено восстановление аккаунта.",
+        recovery_generated: "Выпущены коды восстановления.",
         session_title: "Текущая сессия",
         session_sub: "Контекст проверен сервером по криптографической связке аккаунт ↔ устройство ↔ ключ.",
         kv_account_id: "Account ID",
@@ -431,6 +438,12 @@ WEB_UI_HTML = """<!doctype html>
         tab_devices: "Devices",
         tab_actions: "Dangerous Actions",
         tab_recovery: "Recovery Codes",
+        no_recovery: "No active recovery codes. Open Recovery Codes and save a new set offline.",
+        refresh_reuse_detected: "Refresh token reuse detected. The session was revoked.",
+        device_revoked: "Device access revoked.",
+        recovery_completed: "Account recovery completed.",
+        recovery_initiated: "Account recovery requested.",
+        recovery_generated: "Recovery codes issued.",
         session_title: "Current Session",
         session_sub: "Context verified by the server via cryptographic account ↔ device ↔ key binding.",
         kv_account_id: "Account ID",
@@ -585,7 +598,22 @@ WEB_UI_HTML = """<!doctype html>
     }
 
     function renderProfile() {
+      const notice = $("securityNotice");
+      notice.replaceChildren();
+      const security = profile?.security;
+      if (security) {
+        if (!security.recovery_codes) notice.append(t("no_recovery"));
+        for (const event of security.events) {
+          const row = document.createElement("div");
+          row.textContent = new Date(event.latest * 1000).toLocaleString() + " — " + t(event.kind);
+          notice.append(row);
+        }
+      }
+      notice.classList.toggle("hidden", !notice.childNodes.length);
       if (!profile) {
+        lastRecoveryCodes = [];
+        $("recoveryGrid").replaceChildren();
+        $("recoveryWrap").classList.add("hidden");
         $("viewLogin").classList.remove("hidden");
         $("viewApp").classList.add("hidden");
         return;
@@ -840,6 +868,12 @@ WEB_UI_HTML = """<!doctype html>
         lastRecoveryCodes = data.codes || [];
         $("recoveryGrid").innerHTML = lastRecoveryCodes.map(c => `<div class="code-cell">${escapeHtml(c)}</div>`).join("");
         $("recoveryWrap").classList.remove("hidden");
+        if (profile?.security) {
+          profile.security.recovery_codes = lastRecoveryCodes.length;
+          profile.security.events = profile.security.events.filter(e => e.kind !== "recovery_generated");
+          profile.security.events.unshift({kind: "recovery_generated", latest: Date.now() / 1000});
+          renderProfile();
+        }
         toast(t("t_recovery_ok") + " (" + lastRecoveryCodes.length + ")");
       } catch (e) {
         toast(t("t_recovery_err") + ": " + trErr(e.message), "err");

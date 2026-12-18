@@ -15,6 +15,7 @@ from .web_flows_ui import render_pair_ui, render_sso_ui
 from .web_ui import render_bootstrap_ui, render_enroll_ui, render_web_ui, resolve_ui_lang
 
 SESSION_COOKIE = "__Host-locugard_sid"
+MAX_JSON_BYTES = 256 * 1024
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _ASSET_MIME: dict[str, str] = {
     "favicon.svg": "image/svg+xml",
@@ -154,12 +155,16 @@ def create_web_app(
             raise AuthError("invalid_origin", status_code=403)
 
     async def _json_obj(req: Request, *, allow_empty: bool = False) -> dict[str, Any]:
-        raw = await req.body()
+        raw = bytearray()
+        async for chunk in req.stream():
+            if len(raw) + len(chunk) > MAX_JSON_BYTES:
+                raise AuthError("payload_too_large", status_code=413)
+            raw.extend(chunk)
         if not raw and allow_empty:
             return {}
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             raise AuthError("invalid_json", status_code=400)
         if not isinstance(data, dict):
             raise AuthError("invalid_json", status_code=400)
@@ -362,6 +367,7 @@ def create_web_app(
             return JSONResponse({
                 "account_id": ctx.account_id,
                 "display_name": acc["display_name"] if acc else "",
+                "security": auth.store.owner_security_status(ctx.account_id) if ctx.role == "owner" else None,
                 "role": ctx.role,
                 "device_id": ctx.device_id,
                 "network_zone": ctx.network_zone,

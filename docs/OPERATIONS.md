@@ -18,6 +18,45 @@ WebAuthn/passkeys and `__Host-` cookies require a **secure context (`https://`) 
 4. **Reverse proxy (optional):**
    - If terminating TLS in Caddy/Nginx/Traefik, pass the proxy's exact IP(s) in `trusted_proxies` so `extract_client_ip()` resolves client IPs right-to-left from `X-Forwarded-For` without trusting client-spoofed headers.
 
+### Hybrid TLS key exchange
+
+The quickstart server prefers `X25519MLKEM768` for TLS 1.3 when Python 3.15+
+uses OpenSSL 3.5+ with that group available. It keeps OpenSSL's default groups
+for older clients. This protects the shared secret on connections that negotiate
+the hybrid group. The server certificate and the device and passkey signatures
+use their existing algorithms.
+
+Check the Python interpreter that starts Uvicorn with
+`python -c "import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION)"`.
+Set `LOCUGARD_REQUIRE_HYBRID_SUPPORT=1` to fail startup if the server cannot
+configure the preference. The default (`0`) logs a warning and uses the runtime
+defaults when configuration is unavailable. Both settings allow classical clients.
+For an embedded Uvicorn server, pass `ssl_context_factory=server_ssl_context`
+from `locugard.tls` together with the certificate and key. If a reverse proxy
+terminates HTTPS, configure and verify the preference there.
+
+Verify the public endpoint with a Python 3.15+ client and a trusted CA. Use the
+actual DNS name, port, and CA file. Each connection prints the negotiated group.
+
+```python
+import socket
+import ssl
+
+host = "locugard.home.arpa"
+for groups in ("X25519MLKEM768", "X25519:X25519MLKEM768", "X25519"):
+    ctx = ssl.create_default_context(cafile="examples/quickstart/secrets/locugard-local-ca.crt")
+    ctx.set_groups(groups)
+    with socket.create_connection((host, 8443), timeout=5) as raw:
+        with ctx.wrap_socket(raw, server_hostname=host) as conn:
+            print(groups, conn.version(), conn.group())
+```
+
+Expect the hybrid group twice, then X25519. Older quickstart certificates can
+fail strict X.509 validation because they lack key identifiers. Verify existing
+chains before migration. If necessary, arrange trusted replacement certificates
+with the issuer and distribute any new trust anchor before switching servers.
+The setup script reuses existing certificate files.
+
 ---
 
 ## 2. Secret Storage & Filesystem Requirements

@@ -22,6 +22,7 @@ from locugard.auth_permissions import AuthPermissionsBridge
 from locugard.auth_service import AuthError, AuthService, resolve_network_zone
 from locugard.auth_store import AuthStore
 from locugard.permissions_adapter import LocalPermissions
+from locugard.tls import server_ssl_context
 from locugard.web_server import create_web_app
 
 try:
@@ -87,10 +88,29 @@ def _gen_tls(certs_dir: Path) -> tuple[Path, Path, Path]:
     now = dt.datetime.now(dt.timezone.utc)
     ca_k = ec.generate_private_key(ec.SECP256R1())
     ca_n = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "LocuGard Test CA")])
-    ca_c = x509.CertificateBuilder().subject_name(ca_n).issuer_name(ca_n).public_key(ca_k.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1)).add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True).sign(ca_k, hashes.SHA256())
+    ca_c = (
+        x509.CertificateBuilder().subject_name(ca_n).issuer_name(ca_n).public_key(ca_k.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_k.public_key()), critical=False)
+        .add_extension(x509.KeyUsage(True, False, False, False, False, True, True, False, False), critical=True)
+        .sign(ca_k, hashes.SHA256())
+    )
     s_k = ec.generate_private_key(ec.SECP256R1())
     s_n = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
-    s_c = x509.CertificateBuilder().subject_name(s_n).issuer_name(ca_n).public_key(s_k.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1)).add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True).add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]), critical=False).add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False).sign(ca_k, hashes.SHA256())
+    s_c = (
+        x509.CertificateBuilder().subject_name(s_n).issuer_name(ca_n).public_key(s_k.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_k.public_key()), critical=False)
+        .add_extension(x509.SubjectAlternativeName([
+            x509.DNSName("localhost"), x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+        ]), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .sign(ca_k, hashes.SHA256())
+    )
     ca_p, crt_p, key_p = certs_dir / "ca.crt", certs_dir / "srv.crt", certs_dir / "srv.key"
     ca_p.write_bytes(ca_c.public_bytes(serialization.Encoding.PEM))
     crt_p.write_bytes(s_c.public_bytes(serialization.Encoding.PEM))
@@ -108,7 +128,8 @@ def _http(url: str, ctx: ssl.SSLContext, method: str = "GET", data: dict | None 
         with urllib.request.urlopen(req, context=ctx, timeout=5) as r:
             return r.status, dict(r.headers.items()), json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers.items()), json.loads(e.read().decode())
+        with e:
+            return e.code, dict(e.headers.items()), json.loads(e.read().decode())
 
 
 class TestStdlibCore(unittest.TestCase):
@@ -297,6 +318,9 @@ class TestAllEightScenarios(unittest.TestCase):
         with self.assertRaises(AuthError):  # даже новый access_token сразу недействителен (T24)
             self.auth.verify_session(toks2["access_token"], peer_ip="192.168.10.20")
         self.assertTrue(any(ev == "refresh_reuse_detected" for ev, _, _ in self.notifications))
+        events = self.store.owner_security_status(self.owner_id)["events"]
+        self.assertEqual([e["kind"] for e in events], ["refresh_reuse_detected"])
+        self.assertEqual(self.store.owner_security_status("other")["events"], [])
 
     def test_s7_s8_modes_1_to_4_synced_passkey_policy_and_recovery(self) -> None:
         o_login = self._web_login(self.owner_key, self.owner_cid, 2)
@@ -477,7 +501,10 @@ class TestAllEightScenarios(unittest.TestCase):
         auth_https = AuthService(self.store, rp_id="localhost", expected_origin=origin)
         bridge_https = AuthPermissionsBridge(self.store, auth_https, self.perms)
         app = create_web_app(auth_https, bridge_https)
-        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, ssl_certfile=str(crt_p), ssl_keyfile=str(key_p), log_level="error"))
+        srv = uvicorn.Server(uvicorn.Config(
+            app, host="127.0.0.1", port=port, log_level="error",
+            ssl_certfile=str(crt_p), ssl_keyfile=str(key_p), ssl_context_factory=server_ssl_context,
+        ))
         th = threading.Thread(target=srv.run, daemon=True)
         th.start()
         ctx = ssl.create_default_context(cafile=str(ca_p))
@@ -505,6 +532,13 @@ class TestAllEightScenarios(unittest.TestCase):
             self.assertIn("Secure", sc)
             self.assertIn("samesite=lax", sc.lower())
             cookie, csrf = sc.split(";", 1)[0], lbody["csrf_token"]
+            status, _, info = _http(f"{origin}/api/protected/profile", ctx, headers={"Cookie": cookie})
+            self.assertEqual(status, 200)
+            self.assertEqual(info["security"], {"recovery_codes": 0, "events": []})
+            from locugard.web_server import MAX_JSON_BYTES
+            status, _, error = _http(f"{origin}/auth/app/login/options", ctx, "POST",
+                                     data={"device_id": "a" * MAX_JSON_BYTES})
+            self.assertEqual((status, error["error"]), (413, "payload_too_large"))
 
             # CSRF без токена и с чужим Origin -> 403
             code, _, _ = _http(f"{origin}/api/protected/dangerous-action/request", ctx, "POST", data={"target": "x"}, headers={"Cookie": cookie, "Origin": origin})

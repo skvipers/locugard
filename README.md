@@ -4,7 +4,9 @@
 
 LocuGard fills the gap between *"no auth because it's on my LAN"* and heavy enterprise identity providers (Keycloak, Authentik). It embeds cleanly into any Python 3.11+ service with a single SQLite database, **zero core dependencies**, and an optional Starlette/WebAuthn HTTPS layer.
 
-> **Status (`v0.4.1`):** Built-in EN/RU Web UI (`include_ui=True`, `/`, `/bootstrap`, `/enroll`, `/pair`), browser-assisted native Device Pairing (`/auth/app/pair/*` for Flutter Windows/Android), centralized Browser SSO with PKCE S256 (`/sso/authorize` + `/api/service/sso/token` for Docalaizer & internal web apps), native HTTPS API (`/auth/app/*`), and service introspection + real-time SSE revocation (`/api/service/*`). Internally red-team audited with automated integration tests covering all threat scenarios, but not yet externally audited by a third-party firm. See [SECURITY.md](SECURITY.md).
+> **0.5.0rc2** adds [hybrid TLS key exchange](docs/OPERATIONS.md#hybrid-tls-key-exchange) to the quickstart server. With Python 3.15+ and OpenSSL 3.5+, it prefers X25519MLKEM768 for compatible clients and supports classical TLS clients.
+
+Built-in EN/RU Web UI (`include_ui=True`, `/`, `/bootstrap`, `/enroll`, `/pair`), browser-assisted native Device Pairing (`/auth/app/pair/*` for Flutter Windows/Android), centralized Browser SSO with PKCE S256 (`/sso/authorize` + `/api/service/sso/token` for Docalaizer & internal web apps), native HTTPS API (`/auth/app/*`), and service introspection + real-time SSE revocation (`/api/service/*`). See [SECURITY.md](SECURITY.md) for audit scope.
 
 **Upgrading from 0.4.0:** request pending approvals again after migration. Independent approval now covers the exact operation. [0.4.1 migration notes](docs/OPERATIONS.md#upgrade-from-040-to-041).
 

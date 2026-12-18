@@ -563,6 +563,29 @@ class AuthStore:
             with self.audit_path.open("a", encoding="utf-8") as f:
                 f.write(line)
 
+    def owner_security_status(self, account_id: str) -> dict[str, Any]:
+        """Return only the current owner's recent security event types and timestamps."""
+        with self.readonly() as conn:
+            codes = conn.execute(
+                "SELECT COUNT(*) FROM recovery_codes WHERE account_id=? AND state='active'", (account_id,)
+            ).fetchone()[0]
+            events = conn.execute(
+                """SELECT kind, MAX(ts) AS latest FROM (
+                    SELECT event_type AS kind, occurred_at AS ts FROM revocation_events
+                    WHERE account_id=? AND event_type IN ('refresh_reuse_detected','device_revoked')
+                    UNION ALL
+                    SELECT 'recovery_completed', occurred_at FROM revocation_events
+                    WHERE account_id=? AND reason IN ('recovery_completed','console_recovery')
+                    UNION ALL
+                    SELECT 'recovery_initiated', created_at FROM recovery_requests
+                    WHERE account_id=? AND state='pending' AND expires_at>?
+                    UNION ALL
+                    SELECT 'recovery_generated', generated_at FROM recovery_codes WHERE account_id=?
+                ) WHERE ts>=? GROUP BY kind ORDER BY latest DESC""",
+                (account_id, account_id, account_id, time.time(), account_id, time.time() - 7 * 86400),
+            ).fetchall()
+        return {"recovery_codes": codes, "events": [dict(row) for row in events]}
+
     def notify(self, event_type: str, recipients: list[str], payload: dict[str, Any]) -> None:
         if self.on_notify is None:
             return
